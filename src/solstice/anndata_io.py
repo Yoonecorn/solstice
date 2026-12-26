@@ -227,13 +227,13 @@ class SOLSTICE:
         self.gene_names_ = np.asarray(gene_names)
         adata.obs["solstice_domain"] = pd.Categorical(dom_res.domains.astype(str))
         adata.obs["solstice_niche_score"] = dom_res.niche_score.astype(np.float32)
+        adata.obs["solstice_domain_confidence"] = dom_res.confidence.astype(np.float32)
         adata.obsm["X_solstice"] = dom_res.embedding_bv.astype(np.float32)
         adata.obsm["X_solstice_h1"] = dom_res.embedding_h1.astype(np.float32)
         adata.uns["solstice_meta"] = {
             "h0": float(self.complex_.h0),
             "operator_mode": self.complex_.operator_mode,
             "n_samples": int(self.complex_.n_samples),
-            "lam_ratio": float(dom_res.lam_ratio),
             "lag1_coherence": float(dom_res.lag1_coherence),
             "n_spatial_genes": int(dom_res.n_spatial_genes),
             "normalized": bool(self._anndata_normalized_),
@@ -345,6 +345,7 @@ class SOLSTICE:
         res = self.transform(X, coords, samples_new=samples_new)
         adata_new.obs["solstice_domain"] = pd.Categorical(res.domains.astype(str))
         adata_new.obs["solstice_niche_score"] = res.niche_score.astype(np.float32)
+        adata_new.obs["solstice_domain_confidence"] = res.confidence.astype(np.float32)
         adata_new.obsm["X_solstice"] = res.embedding_bv.astype(np.float32)
         adata_new.obsm["X_solstice_h1"] = res.embedding_h1.astype(np.float32)
         return res

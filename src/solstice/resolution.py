@@ -1,34 +1,40 @@
 """
 How many domains? A count that depends on the tissue, not on how much of it was measured.
 
-Leaves. The smooth field says which cells belong together: it is cut into 32 to 64 small leaves. The unsmoothed values say how
+Leaves. A smooth field says which cells belong together: it is cut into 32 to 64 small leaves. The unsmoothed values say how
 different the leaves are: a leaf gets the mean unsmoothed profile of its cells. Smoothing turns a sharp border into a ramp; the
 unsmoothed cells on either side of it still have the profile of their own side, so a ramp does not count as a domain of its own.
 Gains. An exact mass-weighted Ward tree over the leaves gives g_K, the drop of the variance within domains, per cell, when K-1
-domains become K. One cut into leaves is one arbitrary choice out of many, so gains are geometric means over FOREST cuts.
-Noise floor. The first gain of structureless twins of the same tissue: same cells, positions, depths and smoothing, but the values
-are what smoothing removed, with a random sign per cell. A price per domain below the floor would split pure noise. Twins are drawn
-until the count no longer depends on which ones were drawn.
-Flat or graded. An even slope cut in two leaves halves with half the mass and a quarter of the variance: the next gain is an eighth of the
-last. No slope makes gains drop faster than that. So where the gain drops more behind a domain that stands above the floor, the tissue is made
-of flat domains.
-Count. Of a flat tissue: up to the last such drop. Of a graded one: a domain can cost anything between the gain of the first cut, above which
-there is one domain, and the noise floor. No price between them is privileged, so the count is the one at the price half way (in logarithms):
-half of the admissible prices ask for fewer domains, half for more.
+domains become K. How wide to smooth and where to cut are arbitrary, so gains are geometric means over the scales of the maps and several cuts each.
+Noise. The first gain of structureless twins of the same tissue: same cells, positions, depths and smoothing, but the values
+are what smoothing removed, with a random sign per cell. That much of every gain is noise. Twins are drawn until the count no longer depends on which
+ones were drawn.
+Flat or graded. Behind the last of a number of flat domains the gain drops. It drops on a slope as well: an even one cut in two leaves halves with half
+the mass and a quarter of the variance, and the next gain is an eighth of the last; the more parts, the less it drops. So the drops are compared with
+those of SLOPES even slopes that are cut into leaves in the same way: by how many spreads is a drop larger than on a slope? If one is more unusual than
+anything on any of the slopes, behind a domain that stands above the noise, the tissue is made of flat domains, as many as up to its most unusual drop.
+Graded tissue has no number of domains of its own, only a resolution. The one taken here: every way in which the tissue varies is cut once. An evenly
+spread quantity cut in the middle keeps a quarter of its variance within the halves, and so do two or three of them that are each cut once. The count is the
+least number of domains that leaves a quarter of the variation between places inside them.
 
 Everything is an average per cell, so copies of a tissue change nothing.
 """
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
+import scipy.sparse as sp
 from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.stats import t as student_t
 
 from .solver import share_out
 
-SLOPE = 8.0
+SLOPES = 64
+WITHIN = 0.25
 MAX_TWINS = 64
-FOREST = tuple((n, by_value) for by_value in (False, True) for n in range(32, 65, 4))
+CELLS = 65_536
+FOREST = ((32, False), (40, True), (56, False), (64, True))
 
 
 def noise_metric(E: np.ndarray) -> np.ndarray:
@@ -38,16 +44,17 @@ def noise_metric(E: np.ndarray) -> np.ndarray:
     return (V / np.sqrt(np.maximum(w, 1e-9 * max(float(w[-1]), 1e-300)))) @ V.T
 
 
-def value_order(Y: np.ndarray, order: np.ndarray) -> np.ndarray:
-    """Cells sorted along the leading axis of the field (ties in canonical order)."""
+def value_order(Y: np.ndarray) -> np.ndarray:
+    """Cells sorted along the leading axis of the field."""
     v = np.linalg.eigh(np.atleast_2d(np.cov(Y, rowvar=False)))[1][:, -1]
     p = Y @ (v * np.sign(v[int(np.argmax(np.abs(v)))]))
-    return order[np.argsort(np.round(p[order], 6), kind="stable")]
+    return np.argsort(np.round(p, 6), kind="stable")
 
 
-def _landmarks(Y: np.ndarray, order: np.ndarray, n_land: int = 8192, n_tree: int = 1500) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Cells taken evenly along an order, some of them, and the Ward tree of these."""
-    P = Y[order[np.linspace(0, len(Y) - 1, min(len(Y), n_land)).astype(np.int64)]]
+def _landmarks(Y: np.ndarray, by_value: bool = False, n_land: int = 8192, n_tree: int = 1500) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cells taken evenly, as they are sorted or along the leading axis of the field, some of them, and the Ward tree of these."""
+    at = np.linspace(0, len(Y) - 1, min(len(Y), n_land)).astype(np.int64)
+    P = Y[value_order(Y)[at] if by_value else at]
     sub = P[np.linspace(0, len(P) - 1, min(len(P), n_tree)).astype(np.int64)]
     return P, sub, linkage(sub, method="ward")
 
@@ -60,11 +67,11 @@ def cut_leaves(Y: np.ndarray, n_leaf: int, start: tuple[np.ndarray, np.ndarray, 
     last = None
     for _ in range(n_iter):
         lab = np.argmin(np.sum(C * C, axis=1)[None, :] - 2.0 * (P @ C.T), axis=1)
-        if last is not None and np.array_equal(lab, last):
+        if last is not None and np.count_nonzero(lab != last) <= 1e-3 * len(lab):
             break
         last = lab
         m = np.bincount(lab, minlength=len(C)).astype(np.float64)
-        S = np.stack([np.bincount(lab, weights=P[:, j], minlength=len(C)) for j in range(P.shape[1])], axis=1)
+        S = sp.csr_matrix((np.ones(len(P)), (lab, np.arange(len(P)))), shape=(len(C), len(P))) @ P
         C = np.where(m[:, None] > 0, S / np.maximum(m, 1.0)[:, None], C)
     out = np.empty(n, dtype=np.int64)
     for a in range(0, n, 65536):
@@ -94,14 +101,14 @@ def ward_gains(M: np.ndarray, w: np.ndarray) -> np.ndarray:
 
 
 def _cuts(n: int) -> list[tuple[int, bool]]:
-    """The forest's leaf cuts for n cells: (number of leaves, whether landmarks follow the leading axis of the field)."""
+    """The leaf cuts for n cells: (number of leaves, whether landmarks follow the leading axis of the field)."""
     return list(dict.fromkeys((int(min(s, max(4, n // 25))), v) for s, v in FOREST))
 
 
-def cut_gains(U: np.ndarray, Z: np.ndarray, T: np.ndarray, order: np.ndarray, cuts: list[tuple[int, bool]]) -> list[np.ndarray]:
+def cut_gains(U: np.ndarray, Z: np.ndarray, T: np.ndarray, cuts: list[tuple[int, bool]]) -> list[np.ndarray]:
     """Gains for each leaf cut: U decides which cells belong together, the unsmoothed Z how different they are."""
     Y, X = (U - U.mean(axis=0)) @ T, (Z - Z.mean(axis=0)) @ T
-    start = {v: _landmarks(Y, value_order(Y, order) if v else order) for v in {v for _, v in cuts}}
+    start = {v: _landmarks(Y, v) for v in {v for _, v in cuts}}
 
     def gains(cut: tuple[int, bool]) -> np.ndarray:
         lab = cut_leaves(Y, cut[0], start[cut[1]])
@@ -112,46 +119,80 @@ def cut_gains(U: np.ndarray, Z: np.ndarray, T: np.ndarray, order: np.ndarray, cu
     return share_out(gains, cuts)
 
 
-def count_from_gains(g: np.ndarray, floor: float) -> tuple[int, bool]:
-    """(count, whether the tissue is made of that many flat domains): see "Flat or graded" and "Count" above."""
-    drops = np.flatnonzero((g[:-1] > floor) & (g[:-1] > SLOPE * g[1:]))
-    if len(drops):
-        return int(drops[-1]) + 2, True
-    return max(2, 1 + int(np.sum(g > np.sqrt(max(float(g[0]), floor) * floor)))), False
+def _gains_on_a_line(x: np.ndarray, n_leaf: int, start: np.ndarray) -> np.ndarray:
+    """ward_gains() of the leaves of a k-means cut of the sorted values x; on a line only neighbours are merged."""
+    n, total = len(x), np.concatenate([[0.0], np.cumsum(x)])
+    at = np.unique(np.concatenate([[0], start, [n]]))
+    for _ in range(60):
+        m = np.diff(total[at]) / np.diff(at)
+        new = np.unique(np.concatenate([[0], np.searchsorted(x, 0.5 * (m[1:] + m[:-1])), [n]]))
+        if np.array_equal(new, at):
+            break
+        at = new
+    w, m = (np.diff(at) / n).tolist(), (np.diff(total[at]) / np.diff(at)).tolist()
+    cost = [w[i] * w[i + 1] / (w[i] + w[i + 1]) * (m[i] - m[i + 1]) ** 2 for i in range(len(w) - 1)]
+    out = np.empty(len(cost))
+    for s in range(len(out) - 1, -1, -1):
+        i = min(range(len(cost)), key=cost.__getitem__)
+        out[s] = cost.pop(i)
+        both = w[i] + w[i + 1]
+        m[i] = (w[i] * m[i] + w[i + 1] * m.pop(i + 1)) / both
+        w[i] = both
+        w.pop(i + 1)
+        for j in (i - 1, i):
+            if 0 <= j < len(cost):
+                cost[j] = w[j] * w[j + 1] / (w[j] + w[j + 1]) * (m[j] - m[j + 1]) ** 2
+    return out
 
 
-def noise_floor(g: np.ndarray, removed: np.ndarray, T: np.ndarray, order: np.ndarray, smooth, stream: int = 5) -> tuple[float, int, list[int]]:
+@lru_cache(maxsize=16)
+def slope_drops(leaves: tuple[int, ...], cells: int = 4096) -> tuple[np.ndarray, np.ndarray, float]:
+    """Drops (in logarithms) of the gain behind 2, 3, ... parts of even slopes: mean, spread, and by how many spreads the most unusual one of all exceeds its mean."""
+    drops = []
+    for a in range(SLOPES):
+        rng = np.random.default_rng([7, 717, a])
+        x = np.sort(rng.random(cells))
+        g = [np.log(_gains_on_a_line(x, k, rng.choice(cells - 1, k - 1, replace=False) + 1)) for k in leaves]
+        g = np.mean([v[: min(map(len, g))] for v in g], axis=0)
+        drops.append(g[:-1] - g[1:])
+    drops = np.array([d[: min(map(len, drops))] for d in drops])
+    mean, spread = drops.mean(axis=0), drops.std(axis=0, ddof=1)
+    return mean, spread, float(np.max((drops - mean) / spread))
+
+
+def count_from_gains(gains: np.ndarray, floor: float, slope: tuple[np.ndarray, np.ndarray, float]) -> tuple[int, bool]:
+    """(count, whether the tissue is made of that many flat domains) from the logarithms of the gains, of their noise and of the drops on a slope: see above."""
+    mean, spread, most = slope
+    n = min(len(gains) - 1, len(mean))
+    unusual = np.where(gains[:n] > floor, (gains[:n] - gains[1 : n + 1] - mean[:n]) / spread[:n], -np.inf)
+    if n > 0 and unusual.max() > most:
+        return 2 + int(unusual.argmax()), True
+    real = np.cumsum(np.maximum(np.exp(gains) - np.exp(floor), 0.0))
+    return 2 if real[-1] <= 0.0 else 2 + int(np.argmax(real >= (1.0 - WITHIN) * real[-1])), False
+
+
+def domain_count(smooth, Z: np.ndarray, removed: np.ndarray, stream: int = 5, only_flat: bool = False) -> tuple[int, dict]:
     """
-    Mean log first gain of structureless twins, one leaf cut each, going round the forest. Twins are drawn 2, 4, 8, ... until every
-    floor inside the 99.7 % Student interval gives the same count. Returns the floor, the number of twins and the counts in the interval.
+    smooth: gives the fields of all scales, one after another, for unsmoothed values of the cells; Z: these values; removed: Z minus its field of the
+    finest scale; only_flat: the count is needed only if the tissue is flat, so the noise is not measured where no gain drops as it does behind flat domains.
     """
-    n, r = removed.shape
-    E = removed - removed.mean(axis=0)
-    cuts = _cuts(n)
-    logs: list[float] = []
-    while True:
-        todo = range(len(logs), max(2, 2 * len(logs)))
-        step = max(1, int(32_000_000 // (n * r)))
-        for a in range(todo.start, todo.stop, step):
-            sign = np.empty((n, min(step, todo.stop - a)))
-            sign[order] = np.stack([2.0 * np.random.default_rng([stream, a + b]).integers(0, 2, n) - 1.0 for b in range(sign.shape[1])], axis=1)
-            smoothed = smooth(np.hstack([sign[:, [b]] * E for b in range(sign.shape[1])]))
-
-            def first_gain(b: int) -> float:
-                return cut_gains(smoothed[:, b * r : (b + 1) * r], sign[:, [b]] * E, T, order, [cuts[(7 * (a + b)) % len(cuts)]])[0][0]
-
-            logs += [float(np.log(max(g, 1e-300))) for g in share_out(first_gain, list(range(sign.shape[1])))]
-        m, half = float(np.mean(logs)), float(student_t.ppf(0.9985, len(logs) - 1) * np.std(logs, ddof=1) / np.sqrt(len(logs)))
-        counts = sorted({count_from_gains(g, float(np.exp(x)))[0] for x in np.linspace(m - half, m + half, 65)})
-        if len(counts) == 1 or len(logs) >= MAX_TWINS:
-            return float(np.exp(m)), len(logs), counts
-
-
-def domain_count(U: np.ndarray, Z: np.ndarray, removed: np.ndarray, order: np.ndarray, smooth, stream: int = 5) -> tuple[int, dict]:
-    """U smooth field, Z unsmoothed values, removed = Z minus its lightly smoothed version, smooth = the operator that made U from Z."""
-    T = noise_metric(removed)
-    logs = [np.log(np.maximum(g, 1e-12 * max(float(g[0]), 1e-300))) for g in cut_gains(U, Z, T, order, _cuts(len(U)))]
-    g = np.exp(np.mean([x[: min(map(len, logs))] for x in logs], axis=0))
-    floor, twins, counts = noise_floor(g, removed, T, order, smooth, stream)
-    k, flat = count_from_gains(g, floor)
-    return k, {"gains": g, "floor": floor, "exact": flat, "twins": twins, "counts": counts}
+    at = np.linspace(0, len(Z) - 1, min(len(Z), CELLS)).astype(np.int64)
+    T, cuts = noise_metric(removed), _cuts(len(at))
+    all_cuts = share_out(lambda U: cut_gains(U, Z[at], T, cuts), [U[at] for U in smooth(Z)])
+    logs = [np.log(np.maximum(g, 1e-12 * max(float(g[0]), 1e-300))) for gains in all_cuts for g in gains]
+    gains = np.mean([x[: min(map(len, logs))] for x in logs], axis=0)
+    E, floors, slope = removed - removed.mean(axis=0), [], slope_drops(tuple(k for k, _ in cuts))
+    if only_flat and not count_from_gains(gains, -np.inf, slope)[1]:
+        return 0, {"gains": np.exp(gains), "floor": 0.0, "exact": False, "twins": 0, "counts": []}
+    while True:                                 # twins: 2, 4, 8, ... until every floor inside the 99.7 % Student interval gives the same count
+        for a in range(len(floors), max(2, 2 * len(floors))):
+            twin = (2.0 * np.random.default_rng([stream, a]).integers(0, 2, (len(E), 1)) - 1.0) * E
+            fields = list(enumerate(U[at] for U in smooth(twin)))
+            first = share_out(lambda f: cut_gains(f[1], twin[at], T, [cuts[(a + f[0]) % len(cuts)]])[0][0], fields)
+            floors.append(float(np.mean(np.log(np.maximum(first, 1e-300)))))
+        m, half = float(np.mean(floors)), float(student_t.ppf(0.9985, len(floors) - 1) * np.std(floors, ddof=1) / np.sqrt(len(floors)))
+        counts = sorted({count_from_gains(gains, m + x * half, slope)[0] for x in np.linspace(-1.0, 1.0, 65)})
+        if len(counts) == 1 or len(floors) >= MAX_TWINS:
+            break
+    k, flat = count_from_gains(gains, m, slope)
+    return k, {"gains": np.exp(gains), "floor": float(np.exp(m)), "exact": flat, "twins": len(floors), "counts": counts}

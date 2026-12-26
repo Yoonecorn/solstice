@@ -246,10 +246,18 @@ def _serial_section_dec_3d(coords3d: np.ndarray, uniq_z: np.ndarray, z_inv: np.n
 
 
 def _exact_delaunay_3d(coords3d: np.ndarray, h0: float, r_char: float):
-    """Native 3D Gabriel-pruned Delaunay tetrahedral complex with exact 3D FEM stiffness & volumes."""
-    N = coords3d.shape[0]
-    ord_c = canonical_cell_order(coords3d)
-    c_ord = coords3d[ord_c]
+    """Native 3D Gabriel-pruned Delaunay tetrahedral complex with exact 3D FEM stiffness & volumes, built in canonical order: no sum depends on the order of the cells."""
+    order = canonical_cell_order(coords3d)
+    edges, elen, volume, weight, measure, boundary, by_neighbours = _delaunay_3d_in_order(coords3d[order], h0, r_char)
+    edges = order[edges]
+    edges.sort(axis=1)
+    mass = np.empty_like(volume)
+    mass[order] = volume
+    return edges, elen, mass, weight, measure, boundary, by_neighbours
+
+
+def _delaunay_3d_in_order(coords3d: np.ndarray, h0: float, r_char: float):
+    N, c_ord = coords3d.shape[0], coords3d
     try:
         c_unit = (c_ord - c_ord.mean(axis=0, keepdims=True)) / max(h0, 1e-300); tri = Delaunay(c_unit)
     except Exception as exc:
@@ -260,7 +268,7 @@ def _exact_delaunay_3d(coords3d: np.ndarray, h0: float, r_char: float):
         except Exception:
             raise ValueError(f"3D spatial coordinates could not be tetrahedralized: {exc}") from exc
 
-    simplices = ord_c[tri.simplices]
+    simplices = tri.simplices
     pairs = [(0, 1, 2, 3), (0, 2, 1, 3), (0, 3, 1, 2), (1, 2, 0, 3), (1, 3, 0, 2), (2, 3, 0, 1)]
     all_e = np.sort(np.vstack([simplices[:, [a, b]] for a, b, _, _ in pairs]), axis=1)
     pack = all_e[:, 0].astype(np.int64) * N + all_e[:, 1].astype(np.int64)

@@ -6,6 +6,7 @@ import pytest
 from sklearn.metrics import adjusted_rand_score, roc_auc_score
 
 from solstice import SOLSTICE, SpatialComplex, find_signaling
+from solstice.consensus import Neighbourhood
 from solstice.domains import DomainModel
 from solstice.geometry import _void_pruned_knn_nd
 
@@ -286,14 +287,9 @@ def test_large_sparse_matrix_free_svd():
         shape=(N, G),
     )
     dec = SpatialComplex(coords, device="cpu", seed=0)
-    dm = DomainModel(seed=0)
-    mu = np.asarray(X_sp.mean(axis=0)).ravel()
-    keep_all = np.ones(G, dtype=bool)
-    w_all = np.ones(G, dtype=np.float64)
-    # Explicitly exercise the N * G_sp > 1.2e8 matrix-free branch!
-    Z_lin, V_r, z_rms, r_use = dm._project_weighted_svd(dec, X_sp, mu, keep_all, w_all)
-    assert Z_lin.shape == (N, r_use)
-    assert np.all(np.isfinite(Z_lin))
+    res = DomainModel(seed=0).fit(dec, X_sp, n_domains=2)
+    assert np.all(np.isfinite(res.embedding_h1)) and res.embedding_h1.shape[0] == N
+    assert adjusted_rand_score(dom, res.domains) > 0.95
 
 
 def test_smooth_continuity_persisted_norm_and_ccc_flag_forwarding():
@@ -309,7 +305,7 @@ def test_smooth_continuity_persisted_norm_and_ccc_flag_forwarding():
         X[np.ix_(idx_d, np.arange(d * 12, (d + 1) * 12))] = mask_expr * rng.exponential(4.0, size=mask_expr.shape)
     m = SOLSTICE(device="cpu", seed=0)
     r = m.fit(X, coords, n_domains=4)
-    assert 0.0 < m.domain_model_.gamma_tail < 1.0
+    assert np.all((r.confidence > 0.0) & (r.confidence <= 1.0)), "confidence is a share of the maps"
     r_tr = m.transform(X, coords)
     assert np.array_equal(r.domains, r_tr.domains), "Zero-drift transform failed"
 
@@ -553,8 +549,8 @@ def test_v060_anisotropic_serial_section_3d_prism_coupling():
     assert 3e6 < dec.area < 1.5e7, f"Unexpected serial-section volume: {dec.area:.2e}"
 
 
-def test_v060_uncapped_dyadic_cv_rescues_low_umi_subcellular_bins():
-    """Verify self-stopping uncapped CV ladder scales past 4 h0 on 2 UMI/bin sub-cellular stripes."""
+def test_v060_stripes_of_two_umi_per_bin_are_recovered():
+    """Bins of 2 UMI say nothing one by one; the wide maps recover stripes of 15 bins."""
     rng = np.random.default_rng(104)
     gx, gy = np.meshgrid(np.arange(60, dtype=float), np.arange(60, dtype=float))
     coords = np.column_stack([gx.ravel(), gy.ravel()])
@@ -566,7 +562,6 @@ def test_v060_uncapped_dyadic_cv_rescues_low_umi_subcellular_bins():
     m = SOLSTICE(device="cpu", seed=0)
     res = m.fit(X, coords, n_domains=4)
     ari = adjusted_rand_score(true_st, res.domains)
-    assert res.lam_ratio >= 8.0, f"Expected uncapped CV to choose lam_ratio >= 8, got {res.lam_ratio}"
     assert ari > 0.65, f"Low-UMI sub-cellular stripes failed: ARI={ari:.3f}"
 
 
@@ -947,40 +942,17 @@ def test_v070_streaming_welch_all_tiles_and_lso_bennett_outlier_invariance():
     X = np.log1p(rng.poisson(rates).astype(float))
     X_out = X.copy()
     X_out[0, :4] = 50.0
-    s1 = find_svgs(dec, sp.csr_matrix(X), seed=0).table
-    s2 = find_svgs(dec, sp.csr_matrix(X_out), seed=0).table
+    s1 = find_svgs(dec, sp.csr_matrix(X), seed=0, _allow_count_model=False).table
+    s2 = find_svgs(dec, sp.csr_matrix(X_out), seed=0, _allow_count_model=False).table
     assert int((s1.p_focal_gkf.values[:4] < 0.05).sum()) >= 3
     assert int((s2.p_focal_gkf.values[:4] < 0.05).sum()) >= 3
 
 
 def test_crossfit_spatial_null_gate_controls_highdim_and_preserves_weak_power():
-    """Verify 2-fold cross-fitted null gate blocks G >> N leakage, zero-var M_lift, and multi-sample shift nulls while preserving small-grid and 1 UMI/bin power."""
-    from solstice.domains import _build_subset_g0, _FoldSpatialView
-
-    # 1. Zero-variance M_lift guard & _build_subset_g0 / projection consistency invariants
+    """Half of the cells predict the other half: no false structure for G >> N or shifted sections, and power on small grids, 1 UMI per bin and in 3D."""
     rng = np.random.default_rng(701)
     coords_z = _jittered_grid(20, 20, 10.0, rng)
-    dec_z = SpatialComplex(coords_z, device="cpu", seed=0)
-    dm_z = DomainModel(seed=0)
-    lam_z, r2_z, has_var_z = dm_z._select_cv_scale(dec_z, np.zeros((len(coords_z), 12), dtype=np.float64))
-    assert has_var_z is False and r2_z == -1.0 and lam_z == 1.25
-
-    fold_A = dm_z._make_cv_split(dec_z)
-    idx_A, idx_B = np.where(fold_A)[0], np.where(~fold_A)[0]
-    G0_B = _build_subset_g0(dec_z, idx_B, idx_A)
-    assert G0_B.shape == (len(idx_B), len(idx_B))
-    assert float(np.max(np.abs(G0_B.diagonal()))) == 0.0
-    rs_B = np.asarray(G0_B.sum(axis=1)).ravel()
-    assert np.all((np.abs(rs_B) < 1e-12) | (np.abs(rs_B - 1.0) < 1e-12))
-
     X_chk = rng.normal(0.0, 1.0, size=(len(coords_z), 40))
-    dec_B = _FoldSpatialView(dec_z, idx_B, idx_A)
-    mu_B, keep_B, w_B = dm_z._compute_spatial_gene_weights(dec_B, X_chk, row_idx=idx_B)
-    Z_B, V_r_B, z_rms_B, _, sample_mu_B = dm_z._project_weighted_svd(
-        dec_B, X_chk, mu_B, keep_B, w_B, row_idx=idx_B, return_sample_mu=True
-    )
-    Z_B_proj = dm_z._project_rows_linear(X_chk, idx_B, keep_B, w_B, V_r_B, mu_B, z_rms_B, 1, None, sample_mu_B)
-    assert np.allclose(Z_B_proj, Z_B, atol=1e-10)
 
     # Sparse vs dense cv_pval_ parity
     X_sp_chk = X_chk.copy()
@@ -990,7 +962,6 @@ def test_crossfit_spatial_null_gate_controls_highdim_and_preserves_weak_power():
     rd = md.fit(X_sp_chk, coords_z, n_domains=None)
     rs = ms.fit(sp.csr_matrix(X_sp_chk), coords_z, n_domains=None)
     assert rd.n_domains == rs.n_domains == 1
-    assert abs(md.domain_model_.cv_zstat_ - ms.domain_model_.cv_zstat_) < 1e-12
     assert abs(md.domain_model_.cv_pval_ - ms.domain_model_.cv_pval_) < 1e-12
 
     # 2. G >> N correlated sparse spatial null (N=250, G=4000): leaks strongly under full-sample CV, blocked by cross-fit
@@ -1006,7 +977,7 @@ def test_crossfit_spatial_null_gate_controls_highdim_and_preserves_weak_power():
         assert res_hd.n_domains == 1, f"G>>N null seed={s} hallucinated K={res_hd.n_domains} (p={m_hd.domain_model_.cv_pval_})"
         assert m_hd.domain_model_.cv_pval_ is not None and m_hd.domain_model_.cv_pval_ >= 0.01
 
-    # 3. Multi-sample donor-shift spatial null: per-sample var_A keeps r2_cv uninflated and K=1
+    # 3. Sections that differ in level only have no domains
     c_one = _jittered_grid(14, 14, 10.0, rng)
     c_ms = np.vstack([c_one, c_one, c_one])
     s_ms = np.concatenate([[f"d{i}"] * len(c_one) for i in range(3)])
@@ -1015,7 +986,7 @@ def test_crossfit_spatial_null_gate_controls_highdim_and_preserves_weak_power():
     X_ms[s_ms == "d2"] -= 4.0
     m_ms = SOLSTICE(device="cpu", seed=0)
     res_ms = m_ms.fit(X_ms, c_ms, n_domains=None, samples=s_ms)
-    assert res_ms.n_domains == 1 and m_ms.domain_model_.r2_cv <= 0.0
+    assert res_ms.n_domains == 1 and m_ms.domain_model_.cv_pval_ >= 0.01
 
     # 4. Small 10x10 2-domain grid preserves full detection & accuracy across seeds
     gx10, gy10 = np.meshgrid(np.arange(10) * 10.0, np.arange(10) * 10.0)
@@ -1182,8 +1153,8 @@ def test_v072_regular_grid_permutation_and_zero_drift_count_transform():
     dc_rt = mc.transform(X_cnt, c_reg)
     assert np.array_equal(dc_fit.domains, dc_rt.domains)
     # Single-cell vs 2-cell batch expression-only projection (dec_new=None -> N < 4) must match exactly!
-    Z_batch = mc.domain_model_._project_expression_only(X_cnt[:20], None)
-    Z_one = np.vstack([mc.domain_model_._project_expression_only(X_cnt[i : i + 1], None) for i in range(20)])
+    Z_batch = mc.domain_model_.transform(None, X_cnt[:20]).embedding_h1
+    Z_one = np.vstack([mc.domain_model_.transform(None, X_cnt[i : i + 1]).embedding_h1 for i in range(20)])
     assert float(np.max(np.abs(Z_batch - Z_one))) < 1e-12
 
     # Multi-sample raw counts fit -> transform(samples_new=samples) exact parity!
@@ -1329,7 +1300,7 @@ def test_v073_large_n_pure_depth_null_stays_k1_and_weak_disk_power():
     X_big = sp.csr_matrix(rng.poisson(dep_big[:, None] * pg_big[None, :]).astype(np.float32))
     m_big = SOLSTICE(device="cpu", seed=0)
     rd_big = m_big.fit(X_big, c_big, n_domains=None)
-    assert rd_big.n_domains == 1, f"Large-N pure depth null hallucinated K={rd_big.n_domains} (cv_z={m_big.domain_model_.cv_zstat_:.2f})"
+    assert rd_big.n_domains == 1, f"Large-N pure depth null hallucinated K={rd_big.n_domains} (p={m_big.domain_model_.cv_pval_:.2g})"
 
     # 2. Weak r=5 disk (10 rare genes + 110 null genes, 120 UMI/spot, 4 reps): preserves power with low FDP!
     gx4, gy4 = np.meshgrid(np.arange(40, dtype=float), np.arange(40, dtype=float))
@@ -1364,20 +1335,15 @@ def test_v073_linalg_error_propagates_probe_default_parity_and_50gene_9x_gradien
     gx, gy = np.meshgrid(np.arange(10, dtype=float), np.arange(10, dtype=float))
     c10 = np.column_stack([gx.ravel(), gy.ravel()])
     dec10 = SpatialComplex(c10, device="cpu", seed=0)
-    dm = DomainModel(seed=0)
-    fold_A = dm._make_cv_split(dec10)
-    orig_svd = dm._project_weighted_svd
+    dm, X10 = DomainModel(seed=0), rng.normal(size=(100, 20))
+    t10 = Neighbourhood(dec10.G0, dec10.coords)
+
     def _boom(*args, **kwargs):
         raise np.linalg.LinAlgError("injected numerical failure")
-    dm._project_weighted_svd = _boom
-    try:
-        try:
-            dm._eval_crossfit_null_fold(dec10, rng.normal(size=(100, 20)), fold_A)
-            raise AssertionError("LinAlgError was silently swallowed in _eval_crossfit_null_fold!")
-        except np.linalg.LinAlgError:
-            pass
-    finally:
-        dm._project_weighted_svd = orig_svd
+
+    dm._programs = _boom
+    with pytest.raises(np.linalg.LinAlgError):
+        dm._by_chance(dec10, X10, t10, dm._deal(dec10))
 
     for sd in range(3):
         rr = np.random.default_rng(7390 + sd)
@@ -2230,7 +2196,7 @@ def test_v0100_multithreaded_transform_and_empty_cell_zero_everywhere():
 
 def test_v0100_single_csr_count_and_noncount_float64_parity_and_tiny_sparse_crossfit():
     """Single-CSR moments match X_csc to <1e-11 for both count and float32 non-count matrices; tiny sparse returns K=1."""
-    from solstice.domains import DomainModel, _PoissonPearsonMatrix
+    from solstice.domains import DomainModel, _NullCenteredLog1pMatrix
     gx, gy = np.meshgrid(np.arange(72, dtype=float), np.arange(72, dtype=float))
     c = np.column_stack([gx.ravel(), gy.ravel()])
     dec = SpatialComplex(c, device="cpu", seed=0)
@@ -2243,11 +2209,11 @@ def test_v0100_single_csr_count_and_noncount_float64_parity_and_tiny_sparse_cros
     assert np.max(np.abs(w_csr - w_csc)) < 1e-11
     rng = np.random.default_rng(1041)
     X_cnt = sp.csr_matrix(rng.poisson(1.2, (len(c), 24)).astype(np.float32))
-    Xp_csr = _PoissonPearsonMatrix(X_cnt, dec.sample_indices)
-    assert Xp_csr.X_csc is None
+    Xp_csr = _NullCenteredLog1pMatrix(X_cnt, dec.sample_indices, dec=dec, section_of_cell=dec.sample_codes)
+    assert Xp_csr.S_csc is None
     mu_c1, _, w_c1 = dm._compute_spatial_gene_weights(dec, Xp_csr)
-    Xp_csc = _PoissonPearsonMatrix(X_cnt, dec.sample_indices)
-    Xp_csc.X_csc = X_cnt.tocsc()
+    Xp_csc = _NullCenteredLog1pMatrix(X_cnt, dec.sample_indices, dec=dec, section_of_cell=dec.sample_codes)
+    Xp_csc.S_csc = Xp_csc.X_csc = Xp_csc.S_csr.tocsc()
     mu_c2, _, w_c2 = dm._compute_spatial_gene_weights(dec, Xp_csc)
     assert np.max(np.abs(mu_c1 - mu_c2)) < 1e-11
     assert np.max(np.abs(w_c1 - w_c2)) < 1e-11
@@ -2358,3 +2324,122 @@ def test_e2_loop2_cuda_cpu_svg_fastpath_parity():
     lp_g = -np.log10(np.clip(sv_gpu.pvals, 1e-300, 1.0))
     assert float(np.corrcoef(lp_c, lp_g)[0, 1]) > 0.9999
 
+
+def test_direct_solstice_fit_recovers_cp10k_log1p_depth_null():
+    """Direct SOLSTICE.fit() and find_svgs() recover verified CP10k+log1p float32 counts so depth gradients yield K=1 and 0 SVGs."""
+    rng = np.random.default_rng(919)
+    gx, gy = np.meshgrid(np.arange(24.0), np.arange(24.0))
+    c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (24 * 24, 2))
+    depth = np.where(c[:, 0] >= 12.0, 150.0, 30.0)
+    p = rng.dirichlet(np.ones(80))
+    C = rng.poisson(np.outer(depth, p)).astype(np.float32)
+    rs = np.maximum(C.sum(axis=1, keepdims=True), 1.0)
+    X_log1p = sp.csr_matrix(np.log1p(C / rs * 1e4).astype(np.float32))
+    m = SOLSTICE(device="cpu", seed=0)
+    r = m.fit(X_log1p, c, n_domains=None)
+    assert r.n_domains == 1, f"Direct SOLSTICE.fit(CP10k+log1p) leaked depth into K={r.n_domains}"
+    assert np.array_equal(m.transform(X_log1p, c).domains, r.domains)
+    sv = m.find_svgs(X_log1p)
+    assert int((sv.table["q_val"] < 0.05).sum()) == 0
+
+
+def test_maybe_recover_counts_empty_and_shallow_prefix_dense_sparse_shuffle():
+    """maybe_recover_counts is mathematically equivalent to recover_exact_counts across empty/1-UMI prefixes, dense/sparse layouts, and row shuffles."""
+    rng = np.random.default_rng(2026)
+    gx, gy = np.meshgrid(np.arange(50.0), np.arange(40.0))
+    c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0, 0.05, (2000, 2))
+    ord_x = np.argsort(c[:, 0], kind="stable")
+    c = c[ord_x]
+
+    # Case 1: empty600_dense vs empty600_sparse (600 empty left spots + 30/200 depth step)
+    dep1 = np.where(c[:, 0] >= 35.0, 200.0, 30.0)
+    C1 = rng.poisson(np.outer(dep1, rng.dirichlet(np.ones(120)))).astype(np.float32)
+    C1[:600] = 0.0
+    Xl1_d = np.log1p(C1 / np.maximum(C1.sum(1, keepdims=True), 1.0) * 1e4).astype(np.float32)
+    Xl1_s = sp.csr_matrix(Xl1_d)
+    perm1 = rng.permutation(len(c))
+    m1d = SOLSTICE(device="cpu", seed=0); r1d = m1d.fit(Xl1_d, c, n_domains=None); sv1d = m1d.find_svgs(Xl1_d)
+    m1s = SOLSTICE(device="cpu", seed=0); r1s = m1s.fit(Xl1_s, c, n_domains=None); sv1s = m1s.find_svgs(Xl1_s)
+    m1p = SOLSTICE(device="cpu", seed=0); r1p = m1p.fit(Xl1_d[perm1], c[perm1], n_domains=None); sv1p = m1p.find_svgs(Xl1_d[perm1])
+    assert r1d.n_domains == 1 and r1s.n_domains == 1 and r1p.n_domains == 1
+    assert int((sv1d.table["q_val"] < 0.05).sum()) == 0
+    assert int((sv1s.table["q_val"] < 0.05).sum()) == 0
+    assert int((sv1p.table["q_val"] < 0.05).sum()) == 0
+
+    # Case 2: shallow600_max1_sparse (600 low-x 1-UMI spots + 30/200 depth step, unshuffled & row-shuffled)
+    dep2 = np.where(c[:, 0] >= 35.0, 200.0, 30.0)
+    C2 = rng.poisson(np.outer(dep2, rng.dirichlet(np.ones(200)))).astype(np.float32)
+    C2[:600] = 0.0
+    C2[np.arange(600), rng.integers(0, 200, size=600)] = 1.0
+    Xl2_s = sp.csr_matrix(np.log1p(C2 / np.maximum(C2.sum(1, keepdims=True), 1.0) * 1e4).astype(np.float32))
+    perm2 = rng.permutation(len(c))
+    m2 = SOLSTICE(device="cpu", seed=0); r2 = m2.fit(Xl2_s, c, n_domains=None); sv2 = m2.find_svgs(Xl2_s)
+    m2p = SOLSTICE(device="cpu", seed=0); r2p = m2p.fit(Xl2_s[perm2], c[perm2], n_domains=None); sv2p = m2p.find_svgs(Xl2_s[perm2])
+    assert r2.n_domains == 1 and r2p.n_domains == 1
+    assert int((sv2.table["q_val"] < 0.05).sum()) == 0
+    assert int((sv2p.table["q_val"] < 0.05).sum()) == 0
+
+
+def test_maybe_recover_counts_r3_diffuse1umi_visiumhd_linear_and_explicit_zero_csr():
+    """maybe_recover_counts matches recover_exact_counts on diffuse 1-UMI, Visium HD 2um, linear CP10k ties, and explicit-zero CSR."""
+    from solstice.canonical import maybe_recover_counts, recover_exact_counts
+
+    rng = np.random.default_rng(20261226)
+    gx, gy = np.meshgrid(np.arange(50.0), np.arange(40.0))
+    c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0, 0.05, (2000, 2))
+    c = c[np.argsort(c[:, 0], kind="stable")]
+
+    # Case A: 600 diffuse 1-UMI rows (nnz=15) + 1400 multi-level rows (nnz=8) under spatial depth gradient
+    C_a = np.zeros((2000, 120), dtype=np.float32)
+    for i in range(600):
+        C_a[i, rng.choice(120, size=15, replace=False)] = 1.0
+    for i in range(600, 2000):
+        cols = rng.choice(120, size=8, replace=False)
+        C_a[i, cols] = 1.0
+        C_a[i, cols[:2]] = rng.integers(2, 6, size=2)
+    Xl_a = np.log1p(C_a / np.maximum(C_a.sum(1, keepdims=True), 1.0) * 1e4).astype(np.float32)
+    assert recover_exact_counts(Xl_a)[1].get("verified", False)
+    assert maybe_recover_counts(Xl_a)[1] is True
+    assert maybe_recover_counts(sp.csr_matrix(Xl_a))[1] is True
+    assert SOLSTICE(device="cpu", seed=0).fit(sp.csr_matrix(Xl_a), c, n_domains=None).n_domains == 1
+
+    # Case B: Visium HD 2um-like sparse Poisson depth null (0.4 -> 1.8 UMIs/bin across 1,500 genes)
+    rng_hd = np.random.default_rng(31415)
+    gxh, gyh = np.meshgrid(np.arange(100.0), np.arange(80.0))
+    ch = np.column_stack([gxh.ravel(), gyh.ravel()])
+    dep_h = np.where(ch[:, 0] >= 50.0, 1.8, 0.4)
+    p_h = rng_hd.dirichlet(np.ones(1500))
+    C_hd = rng_hd.poisson(np.outer(dep_h, p_h)).astype(np.float32)
+    Xl_hd = sp.csr_matrix(np.log1p(C_hd / np.maximum(C_hd.sum(1, keepdims=True), 1.0) * 1e4).astype(np.float32))
+    assert recover_exact_counts(Xl_hd)[1].get("verified", False)
+    assert maybe_recover_counts(Xl_hd)[1] is True
+
+    # Case C: Exact linear CP10k tie (rsum == 10000.0, nnz == 8) row-shuffle invariance
+    C_c = np.zeros((2000, 80), dtype=np.float32)
+    for i in range(600):
+        C_c[i, rng.choice(80, size=8, replace=False)] = 1.0
+    for i in range(600, 2000):
+        cols = rng.choice(80, size=8, replace=False)
+        C_c[i, cols] = np.array([4, 4, 2, 2, 1, 1, 1, 1], dtype=np.float32)
+    Xlin = sp.csr_matrix((C_c / C_c.sum(1, keepdims=True) * 1e4).astype(np.float32))
+    perm = rng.permutation(2000)
+    assert maybe_recover_counts(Xlin)[1] is True
+    assert maybe_recover_counts(Xlin[perm].tocsr())[1] is True
+
+    # Case D: Dense vs unpruned explicit-zero CSR parity on bit-identical matrix
+    dep_d = np.where(c[:, 0] >= 25.0, 200.0, 30.0)
+    C_d = rng.poisson(np.outer(dep_d, rng.dirichlet(np.ones(200)))).astype(np.float32)
+    C_d[:520] = 0.0
+    C_d[np.arange(520), rng.integers(0, 200, size=520)] = 1.0
+    Xl_d = np.log1p(C_d / np.maximum(C_d.sum(1, keepdims=True), 1.0) * 1e4).astype(np.float32)
+    rows_z = np.repeat(np.arange(520, dtype=np.int32), 40)
+    cols_z = np.tile(np.arange(40, dtype=np.int32), 520)
+    Xl_ez = sp.csr_matrix(Xl_d)
+    Xl_ez = sp.csr_matrix(
+        (np.concatenate([Xl_ez.data, np.zeros(len(rows_z), dtype=np.float32)]), (np.concatenate([Xl_ez.tocoo().row, rows_z]), np.concatenate([Xl_ez.tocoo().col, cols_z]))),
+        shape=Xl_d.shape,
+    )
+    assert np.array_equal(Xl_ez.toarray(), Xl_d)
+    assert maybe_recover_counts(Xl_d)[1] is True
+    assert maybe_recover_counts(Xl_ez)[1] is True
+    assert SOLSTICE(device="cpu", seed=0).fit(Xl_ez, c, n_domains=None).n_domains == 1

@@ -24,18 +24,19 @@ from __future__ import annotations
 
 import numpy as np
 import scipy.sparse as sp
+from scipy.optimize import nnls
+
+from .solver import blocks_of, share_out
 
 
-def _nnls(gram: np.ndarray, rhs: np.ndarray, start: np.ndarray, sweeps: int = 1000) -> np.ndarray:
-    """min w'Gw - 2 w'y with w >= 0 for many y at once, by coordinate descent."""
-    w, d = np.maximum(start, 0.0), np.maximum(np.diag(gram), 1e-300)
-    for _ in range(sweeps):
-        w0 = w.copy()
-        for k in range(len(d)):
-            w[k] = np.maximum(w[k] + (rhs[k] - gram[k] @ w) / d[k], 0.0)
-        if np.max(np.abs(w - w0)) <= 1e-7 * max(np.max(np.abs(w)), 1e-300):
-            break
-    return w
+def _nnls(gram: np.ndarray, rhs: np.ndarray) -> np.ndarray:
+    """min w'Gw - 2 w'y with w >= 0 for many y (columns of rhs). The curves are nearly collinear, so nothing short of an exact solution will do."""
+    d, V = np.linalg.eigh(0.5 * (gram + gram.T))
+    root = np.sqrt(np.maximum(d, 1e-12 * max(float(d[-1]), 1e-300)))
+    A, Y = (V * root).T, (V / root).T @ rhs
+    if Y.shape[1] == 0:
+        return np.zeros((len(A), 0), dtype=np.float64)
+    return np.column_stack(share_out(lambda b: np.column_stack([nnls(A, y, maxiter=100 * len(A))[0] for y in Y[:, b].T]), blocks_of(Y.shape[1], 256)))
 
 
 class DepthCurves:
@@ -96,9 +97,7 @@ class DepthCurves:
         q = M.shape[1]
         noise = q * ((M - Mh).T @ (M - Mh)) / max(len(rows) - q, 1)         # what chance alone puts into Mh'Mh
         G = Mh.T @ Mh
-        out.C = _nnls(
-            G + noise + 1e-10 * np.trace(G) / q * np.eye(q), first.T @ np.asarray(Br.T @ Z).T + noise @ self.default, self.default
-        )
+        out.C = _nnls(G + noise + 1e-10 * np.trace(G) / q * np.eye(q), first.T @ np.asarray(Br.T @ Z).T + noise @ self.default)
         return out
 
     def predicted(self, rows, cols) -> np.ndarray:

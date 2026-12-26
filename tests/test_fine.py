@@ -432,8 +432,7 @@ def test_repeated_coords_equal_total_row_shuffle_invariant():
                 assert np.array_equal(ms.transform(X_mat[rp], c[rp]).domains[inv], r0.domains)
 
 
-def test_active_tie_half_length_crossfit_null_10k():
-    """Auto-K cross-fit null gate at N > 10,000 and G > 2,000 must slice _active_tie to training fold length."""
+def test_no_domains_in_a_very_sparse_tissue_of_10k_cells_and_2k_genes():
     import scipy.sparse as sp
     from solstice import SOLSTICE
 
@@ -472,12 +471,9 @@ def test_contrasts_canonical_order_above_witnesses():
     assert float(np.max(np.abs(np.abs(u0) - np.abs(up)))) < 1e-12
 
 
-def test_taken_in_canonical_csr_and_transform_tie_restore():
-    """taken_in() produces bit-identical CSR K/G0 across row shuffles, and transform() restores _active_tie."""
+def test_taken_in_gives_the_same_matrices_for_any_order_of_rows():
     import scipy.sparse as sp
-    from solstice import SOLSTICE, SpatialComplex
-    from solstice.canonical import canonical_cell_order
-
+    from solstice import SpatialComplex
     rng = np.random.default_rng(404)
     side = 16
     gx, gy = np.meshgrid(np.arange(float(side)), np.arange(float(side)))
@@ -488,23 +484,13 @@ def test_taken_in_canonical_csr_and_transform_tie_restore():
 
     dec0 = SpatialComplex(c, device="cpu", seed=0)
     decp = SpatialComplex(c[p], device="cpu", seed=0)
-    k0 = DomainModel._content_tie_key(X, np.asarray(X.sum(1)).ravel())
-    kp = DomainModel._content_tie_key(X[p], np.asarray(X[p].sum(1)).ravel())
-    o0 = canonical_cell_order(c, dec0.sample_codes, tie_key=k0)
-    op = canonical_cell_order(c[p], decp.sample_codes, tie_key=kp)
-    t0, tp = dec0.taken_in(o0), decp.taken_in(op)
+    t0, tp = dec0.taken_in(DomainModel._cells_in_order(dec0, X)), decp.taken_in(DomainModel._cells_in_order(decp, X[p]))
     assert np.array_equal(t0.K.indptr, tp.K.indptr)
     assert np.array_equal(t0.K.indices, tp.K.indices)
     assert np.array_equal(t0.K.data, tp.K.data)
     assert np.array_equal(t0.G0.indptr, tp.G0.indptr)
     assert np.array_equal(t0.G0.indices, tp.G0.indices)
     assert np.array_equal(t0.G0.data, tp.G0.data)
-
-    m = SOLSTICE(device="cpu", seed=0)
-    m.fit(X, c, n_domains=2)
-    tie_before = m.domain_model_._active_tie.copy()
-    m.transform(X[:20], c[:20])
-    assert np.array_equal(m.domain_model_._active_tie, tie_before)
 
 
 def test_pieces_worth_least_cost_bound():
@@ -589,38 +575,6 @@ def test_fine_small_niche_apart_loop_blocks_detached_pocket():
     assert int((z2[pocket_dissolve] == 2).sum()) == 0
 
 
-def test_along_structures_dimension_ratio_scaling_2d_and_3d():
-    """Per-node symmetric conductance normalization scales by d/(d-1) (2.0 in 2D, 1.5 in 3D) and is scale-invariant."""
-    from solstice.domains import DomainModel
-
-    rng = np.random.default_rng(705)
-    dm = DomainModel(seed=0)
-
-    # 2D check: 1e-3 coordinate scale invariance + d/(d-1) = 2.0 scaling
-    gx, gy = np.meshgrid(np.arange(16.0), np.arange(16.0))
-    c2 = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (256, 2))
-    dec2 = SpatialComplex(c2, device="cpu", seed=0)
-    u2 = np.column_stack([(c2[:, 0] >= 8.0).astype(float), np.sin(c2[:, 1] / 3.0)])
-    w2 = dm._along_structures(dec2, u2, dec2.h0, np.arange(256))
-    dec2s = SpatialComplex(c2 * 1e-3, device="cpu", seed=0)
-    w2s = dm._along_structures(dec2s, u2, dec2s.h0, np.arange(256))
-    assert np.allclose(w2 / np.maximum(dec2.star1, 1e-12), w2s / np.maximum(dec2s.star1, 1e-12), rtol=1e-6, atol=1e-6)
-    ratio2 = float(np.sum(w2)) / float(np.sum(dec2.star1))
-    assert 1.8 < ratio2 < 2.2, f"Unexpected 2D dimension-ratio conductance ratio: {ratio2}"
-
-    # 3D check: 1e-3 coordinate scale invariance + d/(d-1) = 1.5 scaling
-    g3x, g3y, g3z = np.meshgrid(np.arange(6.0), np.arange(6.0), np.arange(6.0))
-    c3 = np.column_stack([g3x.ravel(), g3y.ravel(), g3z.ravel()]) + rng.normal(0.0, 0.05, (216, 3))
-    dec3 = SpatialComplex(c3, device="cpu", seed=0)
-    u3 = np.column_stack([(c3[:, 0] >= 3.0).astype(float), np.sin(c3[:, 1] / 2.0)])
-    w3 = dm._along_structures(dec3, u3, dec3.h0, np.arange(216))
-    dec3s = SpatialComplex(c3 * 1e-3, device="cpu", seed=0)
-    w3s = dm._along_structures(dec3s, u3, dec3s.h0, np.arange(216))
-    assert np.allclose(w3 / np.maximum(dec3.star1, 1e-12), w3s / np.maximum(dec3s.star1, 1e-12), rtol=1e-6, atol=1e-6)
-    ratio3 = float(np.sum(w3)) / float(np.sum(dec3.star1))
-    assert 1.35 < ratio3 < 1.65, f"Unexpected 3D dimension-ratio conductance ratio: {ratio3}"
-
-
 def test_null_centered_log1p_uses_csr_row_stream_above_5k():
     """Above N=5,000, _compute_spatial_gene_weights must use the CSR row-streaming path (0 dense_col_chunk calls) and match S_csc to 1e-12."""
     from solstice.domains import DomainModel, _NullCenteredLog1pMatrix
@@ -655,36 +609,42 @@ def test_null_centered_log1p_uses_csr_row_stream_above_5k():
     assert np.allclose(w_s, w_r, rtol=1e-12, atol=1e-12)
 
 
-def test_post_refine_component_gate_sets_gmm_before_from_component():
-    """Fixed-K fit() must set self.gmm before _apply_post_refine_component_gate invokes _from_component() on a multi-label null component."""
-    from solstice.domains import DomainModel
+@pytest.mark.parametrize("strong", [5.0, 20.0])
+def test_a_weak_niche_is_found_beside_a_strong_one(strong):
+    """The cells of a strong niche, scattered over shuffled tissue, must not raise what chance gives for all other structures."""
+    from solstice import SOLSTICE
+
+    for seed in range(3):
+        rng = np.random.default_rng([41, seed])
+        c = np.column_stack([a.ravel() for a in np.meshgrid(np.arange(45.0), np.arange(45.0))]) + rng.normal(0, 0.05, (2025, 2))
+        y = np.minimum((c[:, 0].clip(0.0) / 15).astype(int), 2)
+        for k, centre in ((3, (7.5, 12.0)), (4, (22.0, 33.0))):
+            y[np.argsort(np.linalg.norm(c - centre, axis=1))[:25]] = k
+        mean = np.tile(rng.gamma(0.7, 1.0, 200) + 0.05, (5, 1))
+        for k, fold in enumerate((3.0, 3.0, 3.0, strong, 1.8)):
+            mean[k, k * 30 : (k + 1) * 30] *= fold
+        X = sp.csr_matrix(rng.poisson(mean[y] * rng.lognormal(0, 0.3, (2025, 1)) * 0.8).astype(np.float32))
+        z = SOLSTICE(device="cpu", seed=0).fit(X, c).domains
+        assert len(np.unique(z)) == 5 and min(_f1(z, y == 3), _f1(z, y == 4)) > 0.9
+
+
+def test_bands_beside_a_detached_piece_of_noise():
+    """A given number of domains: the piece with bands has them, the piece of plain noise beside it is one domain, and nothing breaks."""
+    from sklearn.metrics import adjusted_rand_score
+    from solstice import SOLSTICE
 
     rng = np.random.default_rng(715)
     gx, gy = np.meshgrid(np.arange(16.0), np.arange(16.0))
     c0 = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (256, 2))
     c = np.vstack([c0, c0 + np.array([200.0, 0.0])])
-    dec = SpatialComplex(c, device="cpu", seed=0)
-    # Component 0: 3 strong bands; Component 1: pure i.i.d. Poisson noise (null)
-    mu_mat = np.full((512, 60), 1.5)
-    mu_mat[:256][c0[:, 0] < 5.0, :15] = 6.0
-    mu_mat[:256][(c0[:, 0] >= 5.0) & (c0[:, 0] < 11.0), 15:30] = 6.0
-    mu_mat[:256][c0[:, 0] >= 11.0, 30:45] = 6.0
-    X = sp.csr_matrix(rng.poisson(mu_mat).astype(np.float32))
-
-    # Force the exact fixed-K trigger: pre_dom has 2 labels on null component 1, post_dom has 3 labels on component 1
-    dm = DomainModel(seed=0)
-    orig_gate = dm._apply_post_refine_component_gate
-
-    def _force_multi_label_null_gate(dec_g, X_g, pre_dom, post_dom, **kw):
-        pre2 = pre_dom.copy()
-        post2 = post_dom.copy()
-        pre2[256:384], pre2[384:] = 0, 1
-        post2[256:340], post2[340:420], post2[420:] = 0, 1, 2
-        return orig_gate(dec_g, X_g, pre2, post2, **kw)
-
-    dm._apply_post_refine_component_gate = _force_multi_label_null_gate
-    res = dm.fit(dec, X, n_domains=3)
-    assert hasattr(dm, "gmm") and res.domains.shape == (512,)
+    band = np.digitize(c0[:, 0], [5.0, 11.0])
+    mean = np.full((512, 60), 1.5)
+    for k in range(3):
+        mean[:256][band == k, 15 * k : 15 * k + 15] = 6.0
+    X = sp.csr_matrix(rng.poisson(mean).astype(np.float32))
+    for k in (3, 4, None):
+        z = SOLSTICE(device="cpu", seed=0).fit(X, c, n_domains=k).domains
+        assert adjusted_rand_score(band, z[:256]) > 0.9 and len(np.unique(z[256:])) == 1
 
 
 def test_uncoalesced_raw_sparse_csr_above_5k_parity():
@@ -739,4 +699,51 @@ def test_uncoalesced_raw_sparse_csr_above_5k_parity():
         assert float(np.max(np.abs(w0 - w1))) <= 1e-12
     r0 = DomainModel(seed=0).fit(dec, X_coal, n_domains=2)
     r1 = DomainModel(seed=0).fit(dec, X_split, n_domains=2)
-    assert int((r0.domains != r1.domains).sum()) == 0 
+    assert int((r0.domains != r1.domains).sum()) == 0
+
+
+def test_border_disconnected_power_of_two_cliques_no_singular_crash():
+    """Two disconnected degree-3 cliques assigned cleanly to domains 0 and 1 must not raise LinAlgError in _Border."""
+    import scipy.sparse as sp
+    from solstice.fine import _Border, _Contacts
+
+    A = np.zeros((8, 8), dtype=np.float64)
+    for off in (0, 4):
+        for i in range(4):
+            for j in range(4):
+                if i != j:
+                    A[off + i, off + j] = 1.0
+    tc = _Contacts(sp.csr_matrix(A))
+    rng = np.random.default_rng(7)
+    Z = np.vstack([rng.normal(0.0, 0.2, (4, 3)), rng.normal(2.0, 0.2, (4, 3))])
+    z = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int64)
+    b = _Border(Z, np.ones(8, dtype=np.float64), tc, z, 2)
+    assert np.all(np.isfinite(b.step))
+
+
+def test_fine_apply_gone_empty_ix_matches_no_passing_piece():
+    """When a replaced small structure is completely absent in transform (len(ix) == 0), domain `gone` is still dissolved cleanly."""
+    from solstice.fine import _Contacts, _Cells, _apply
+    from solstice.geometry import SpatialComplex
+
+    rng = np.random.default_rng(17)
+    gx, gy = np.meshgrid(np.arange(12.0), np.arange(12.0))
+    c = np.column_stack([gx.ravel(), gy.ravel()])
+    dec = SpatialComplex(c, device="cpu", seed=0)
+    t = _Contacts(dec.G0)
+    n = len(c)
+    z0 = np.where(c[:, 0] < 4.0, 0, np.where(c[:, 0] < 8.0, 1, 2))
+    Z = np.zeros((n, 3), dtype=np.float64)
+    for k in range(3):
+        Z[z0 == k, k] = 4.0
+    Z += rng.normal(0.0, 0.2, Z.shape)
+    s = np.ones(n, dtype=np.float64)
+    A = np.eye(3, dtype=np.float64)[z0]
+    c3 = _Cells(Z, s, z0, 3, t)
+    profile = np.array([1000.0, 1000.0, 1000.0], dtype=np.float64)
+    m4 = np.vstack([c3.m, profile[None, :]])
+    P4 = np.eye(4, dtype=np.float64)
+    step = ("more", (c3.T, c3.m, c3.P), profile, 1.0, 1, (c3.T, m4, P4))
+    z_out, A_out = _apply(step, Z, s, t, z0, A)
+    assert int((z_out == 1).sum()) == 0
+    assert A_out.shape == (n, 3)

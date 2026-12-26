@@ -1,11 +1,11 @@
 """
 Thin layers, small niches and sharp borders, judged on unsmoothed cells.
 
-Domains are cut on a smooth field, which blurs whatever is only a few cells wide. This step goes back to the unsmoothed cells and asks:
+Domains are cut on smooth fields, which blur whatever is only a few cells wide. This step goes back to the unsmoothed cells and asks:
 
-1. Is there a small structure with a profile of its own? It is grown from the places where a cell and its contacts deviate together.
+1. Is there a small structure with a profile of its own, and an edge? It is grown from the places where a cell and its contacts deviate together.
    It is added as one more domain, or replaces the least supported one if it is worth more.
-2. Does a patch at a border belong to the other side?
+2. On which side of a border is every cell? What the maps say is where it starts from, and its own values count as far as the tissue makes a step there.
 
 Everything is weighed as evidence in nats. Shallow cells are noisier: depth_law() measures how signal and noise of a cell follow its depth, and
 depth_scales() gives all cells noise of the same size. After whitening with the covariance of the noise a cell with the profile of domain k is
@@ -13,7 +13,7 @@ X_i ~ N(s_i m_k, I). The cells of a domain need not be alike: a stroma is a mixt
 domain k has the profile of domain j with chance P_kj, learned from the cells inside k (all contacts in k). A cell surrounded by its own domain gains
 NEIGHBOURS nats (one per contact in the plane). A member of a new structure is compared with the profile of the OTHER members, and no cell counts for
 more than the strangest cell would in the farthest domain, so one or two odd cells are no evidence. What chance produces is measured on the same
-tissue: for structures while the cells of each domain trade places, for borders with cells from the inside of each domain, whose domain is not in doubt.
+tissue while the cells of each domain trade places.
 
 The programs in which domains differ do not contain what only a small structure expresses. local_programs() adds the directions in
 which neighbours still agree after the domain means are taken out, if they agree more than when cells trade places.
@@ -22,11 +22,15 @@ from __future__ import annotations
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.optimize import minimize
+from scipy.optimize import minimize, minimize_scalar
 from scipy.sparse.csgraph import connected_components
 from scipy.stats import chi2
 
+from .consensus import FINER, FINEST, ROUNDS, _softmax
+from .solver import again, blocks_of, share_out
+
 NEIGHBOURS = 6.0
+MAPS = len(ROUNDS) * len(FINER)
 SHUFFLES = 8
 WITNESSES = 5_000
 
@@ -75,22 +79,35 @@ def contrasts(Z: np.ndarray, s: np.ndarray, z: np.ndarray) -> np.ndarray:
     return U[:, d > 1e-6 * max(float(d[0]), 1e-300)][:, : max(K - 1, 1)]
 
 
+def agreement(Y: np.ndarray, s: np.ndarray, contacts: sp.csr_matrix, piece: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """
+    How much the cells of each of n pieces of tissue agree with their contacts: the sum of the products of all pairs, less what it is on average if they have
+    nothing to do with each other; and the variance that it has then.
+
+    Y: cells on directions with noise of one size, as programs see cells that they were not made of. The level of every piece, and what is proportional to the
+    signal s of its cells, is taken away. The product of two cells then has mean 0 (but for what was taken away from both), and the squares of the products
+    add up to the variance of their sum, whatever the noise of the single cells.
+    """
+    size, B = np.bincount(piece, minlength=n), np.column_stack([np.ones(len(s)), s])
+    H = sp.csr_matrix((np.ones(len(s)), (piece, np.arange(len(s)))), shape=(n, len(s)))
+    G = np.asarray(H @ (B[:, :, None] * B[:, None, :]).reshape(-1, 4)).reshape(n, 2, 2)
+    G = np.linalg.inv(G + 1e-9 * np.maximum(np.trace(G, axis1=1, axis2=2), 1e-300)[:, None, None] * np.eye(2))
+    R = Y - np.einsum("nq,nqd->nd", B, (G @ np.stack([np.asarray(H @ (B[:, [q]] * Y)) for q in (0, 1)], axis=1))[piece])
+    i, j = np.repeat(np.arange(len(s)), np.diff(contacts.indptr)), contacts.indices
+    once = i < j
+    i, j = i[once], j[once]
+    both = np.einsum("ij,ij->i", R[i], R[j])
+    noise = np.asarray(H @ np.einsum("ij,ij->i", R, R)) / np.maximum(size - 2.0, 1.0)
+    taken = noise * np.bincount(piece[i], np.einsum("ij,ijk,ik->i", B[i], G[piece[i]], B[j]), n)
+    return np.bincount(piece[i], both, n) + taken, np.bincount(piece[i], both * both, n)
+
+
 def _trade_places(z: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     """Permutation of the cells inside every group of z."""
     o = np.argsort(z, kind="stable")
     p = np.empty(len(z), dtype=np.int64)
     for g in np.split(o, np.flatnonzero(np.diff(z[o])) + 1):
         p[g] = rng.permutation(g)
-    return p
-
-
-def _as_inside(z: np.ndarray, inside: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """For every place a cell from the inside of the same group of z; a group that is nowhere more than a border trades places."""
-    o = np.argsort(z, kind="stable")
-    p = np.empty(len(z), dtype=np.int64)
-    for g in np.split(o, np.flatnonzero(np.diff(z[o])) + 1):
-        h = g[inside[g]] if inside[g].any() else g
-        p[g] = np.concatenate([rng.permutation(h) for _ in range(-(-len(g) // len(h)))])[: len(g)]
     return p
 
 
@@ -119,7 +136,7 @@ def _top_eigen(apply, Q: np.ndarray, steps: int) -> tuple[np.ndarray, np.ndarray
     return e[::-1], B @ U[:, ::-1]
 
 
-def local_programs(mm, rmm, n_genes: int, G0: sp.csr_matrix, s: np.ndarray, z: np.ndarray, strata: np.ndarray, order: np.ndarray,
+def local_programs(mm, rmm, n_genes: int, G0: sp.csr_matrix, s: np.ndarray, z: np.ndarray, strata: np.ndarray,
                    width: int = 8, steps: int = 5) -> tuple[np.ndarray, np.ndarray]:
     """
     What the domains z leave unexplained: gene directions V in which neighbouring cells still agree after the mean of every domain (in every
@@ -138,8 +155,7 @@ def local_programs(mm, rmm, n_genes: int, G0: sp.csr_matrix, s: np.ndarray, z: n
     if n_genes <= 256:
         all_genes = centre(mm(np.eye(n_genes)))
     else:
-        waves = np.empty((n, width))
-        waves[order] = np.cos(np.pi * (np.arange(n)[:, None] + 0.5) / n * np.arange(1, width + 1))
+        waves = np.cos(np.pi * (np.arange(n)[:, None] + 0.5) / n * np.arange(1, width + 1))
 
     def spectrum(p=None):                      # p[i]: the cell that stands at place i
         if n_genes <= 256:
@@ -154,9 +170,7 @@ def local_programs(mm, rmm, n_genes: int, G0: sp.csr_matrix, s: np.ndarray, z: n
     e, V = spectrum()
     rng, chance = np.random.default_rng([2, 717]), []
     for _ in range(2):
-        p = np.empty(n, dtype=np.int64)
-        p[order] = order[_trade_places(group[order], rng)]
-        e0 = spectrum(p)[0]
+        e0 = spectrum(_trade_places(group, rng))[0]
         chance += [float(e0[0]), -float(e0[-1])]
     V = V[:, e > _next_max(chance)]
     if V.shape[1] == 0:
@@ -175,6 +189,10 @@ class _Contacts:
         self.W = (0.5 * (W + W.T)).tocsr()
         self.B = (sp.eye(self.n, format="csr") + (self.W > 0).astype(np.float64)).tocsr()
         self.total = np.asarray(self.W.sum(axis=1)).ravel()
+        self.mean = (sp.diags(1.0 / np.asarray(self.B.sum(axis=1)).ravel()) @ self.B).tocsr()
+
+    def averaged(self, F: np.ndarray, rounds: int) -> np.ndarray:
+        return again(self.mean, F, rounds)
 
     def inside(self, z: np.ndarray) -> np.ndarray:
         """Cells whose contacts are all of their own domain."""
@@ -189,7 +207,13 @@ class _Contacts:
         return np.repeat(np.arange(len(ix)), m), self.W.indices[at], self.W.data[at]
 
     def around(self, ix: np.ndarray) -> np.ndarray:
-        return np.unique(np.concatenate([ix, self.rows(ix)[1]]))
+        """The cells ix and their contacts."""
+        near = np.concatenate([ix, self.rows(ix)[1]])
+        if len(near) < self.n // 16:
+            return np.unique(near)
+        there = np.zeros(self.n, dtype=bool)
+        there[near] = True
+        return np.flatnonzero(there)
 
     def pieces(self, ix: np.ndarray, kind: np.ndarray) -> tuple[np.ndarray, int]:
         """Connected pieces of the cells ix; cells of different kind are not connected."""
@@ -292,14 +316,18 @@ class _Cells:
         # farthest of the other domains.
         apart = np.sqrt(max(float(np.max(np.einsum("ij,ij->i", m - a, m - a))) for a in m))
         self.most = 0.5 * (s * apart + np.sqrt(chi2.isf(1.0 / max(len(z), 2), m.shape[1]))) ** 2
-        D = _half_squares(self.X, s, m)
-        r = P[z] * np.exp(D.min(axis=1, keepdims=True) - D)
-        total = np.maximum(r.sum(axis=1), 1e-300)
-        self.own = self._count_for(D.min(axis=1) - np.log(total))              # cost of every cell where it is
-        rho = self.X - s[:, None] * ((r / total[:, None]) @ m)                  # and how it deviates from what it is most likely to be there
-        far = 0.5 * np.einsum("ij,ij->i", rho, rho)
-        self.odd = self._count_for(far)
-        self.rho = rho * np.sqrt(self.odd / np.maximum(far, 1e-300))[:, None]
+
+        def some(b: slice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            D = _half_squares(self.X[b], s[b], m)
+            r = P[z[b]] * np.exp(D.min(axis=1, keepdims=True) - D)
+            total = np.maximum(r.sum(axis=1), 1e-300)
+            rho = self.X[b] - s[b, None] * ((r / total[:, None]) @ m)
+            far = 0.5 * np.einsum("ij,ij->i", rho, rho)
+            odd = self._count_for(far, b)
+            return self._count_for(D.min(axis=1) - np.log(total), b), odd, rho * np.sqrt(odd / np.maximum(far, 1e-300))[:, None]
+
+        # cost of every cell where it is, and how it deviates from what it is most likely to be there
+        self.own, self.odd, self.rho = (np.concatenate(q) for q in zip(*share_out(some, blocks_of(len(z)))))
 
     def _count_for(self, cost: np.ndarray, ix=slice(None)) -> np.ndarray:
         most = self.most[ix] if cost.ndim == 1 else self.most[ix][:, None]
@@ -319,18 +347,23 @@ class _Cells:
 
     def cost(self, m: np.ndarray, ix=slice(None), more=1.0) -> np.ndarray:
         """Cost of the cells ix with profile m; more: factor for a profile that the cell itself helped to make."""
-        d = self.X[ix] - self.s[ix][:, None] * m
-        return self._count_for(0.5 * more * np.einsum("ij,ij->i", d, d), ix)
+        return self._count_for(more * _half_squares(self.X[ix], self.s[ix], m[None])[:, 0], ix)
 
     def costs(self, ix=slice(None), without: int | None = None) -> np.ndarray:
         """Cost of the cells ix in every domain; without: as if there were no cells with the profile of this domain."""
-        D, P = _half_squares(self.X[ix], self.s[ix], self.m), self.P
+        P, ix = self.P, np.arange(len(self.s)) if isinstance(ix, slice) else ix
         if without is not None:
             P = np.where(np.arange(len(P)) == without, 0.0, P)
             P /= np.maximum(P.sum(axis=1, keepdims=True), 1e-300)
-            D[:, without] = np.inf
-        low = D.min(axis=1, keepdims=True)
-        return self._count_for(low - np.log(np.maximum(np.exp(low - D) @ P.T, 1e-300)), ix)
+
+        def some(b: slice) -> np.ndarray:
+            D = _half_squares(self.X[ix[b]], self.s[ix[b]], self.m)
+            if without is not None:
+                D[:, without] = np.inf
+            low = D.min(axis=1, keepdims=True)
+            return self._count_for(low - np.log(np.maximum(np.exp(low - D) @ P.T, 1e-300)), ix[b])
+
+        return np.concatenate(share_out(some, blocks_of(len(ix))))
 
     def least_cost(self, ix: np.ndarray) -> np.ndarray:
         """Cost of the cells ix in the domain that fits each best."""
@@ -343,13 +376,14 @@ class _Cells:
         return self.cost(s @ self.X[ix] / S, ix, (S / np.maximum(S - s**2, 1e-9 * S)) ** 2)
 
 
-def _pieces_worth(c: _Cells, t: _Contacts, ix: np.ndarray, cost: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _pieces_worth(c: _Cells, t: _Contacts, ix: np.ndarray, cost: np.ndarray, who: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """
-    Connected pieces of the cells ix and the gain of each with a new profile, in which its cells cost this much: against where they are, with the contacts
-    that this breaks, and no more than against the domain that fits every cell best.
+    Connected pieces of the places ix and the gain of each with a new profile, in which its cells cost this much: against where they are, with the contacts
+    that this breaks, and no more than against the domain that fits every cell best. who: the cells that stand there (those that belong there).
     """
     lab, n = t.pieces(ix, np.zeros(len(ix)))
-    return lab, np.minimum(t.gains(c.own[ix] - cost, c.z, ix, np.full(len(ix), -1), lab, n), np.bincount(lab, c.least_cost(ix) - cost, n))
+    who = ix if who is None else who
+    return lab, np.minimum(t.gains(c.own[who] - cost, c.z, ix, np.full(len(ix), -1), lab, n), np.bincount(lab, c.least_cost(who) - cost, n))
 
 
 def _seeds(c: _Cells, t: _Contacts) -> np.ndarray:
@@ -393,15 +427,35 @@ def _grow(c: _Cells, t: _Contacts, start: np.ndarray, free: np.ndarray) -> tuple
     return float(g[b]), m, ix[lab == b]
 
 
-class _Candidates:
-    """Structures grown from the strongest seeds, best first; a few are kept in hand because the strongest seed is not always the best start."""
+def _parts(c: _Cells, groups: np.ndarray, price: float, most: int = 3) -> list[np.ndarray]:
+    """
+    Domains that differ less than others can end up as one, although some map tells them apart. For every domain that group of a map inside it which needs
+    a profile of its own most, if every cell may instead have the profile of any domain; the cells of the few best that are worth the price of a profile.
+    groups: group of every cell (rows) in every map, numbered through all maps.
+    """
+    K, M = len(c.m), int(groups.max()) + 1
+    more = _half_squares(c.X, c.s, c.m).min(axis=1) - 0.5 * np.einsum("ij,ij->i", c.X, c.X)
+    F = np.hstack([c.s[:, None] * c.X, (c.s * c.s)[:, None], more[:, None]])
 
-    def __init__(self, c: _Cells, t: _Contacts, free: np.ndarray, hand: int = 3):
+    def of_map(g: np.ndarray) -> np.ndarray:
+        return np.asarray(sp.csr_matrix((np.ones(len(g)), (c.z * M + g, np.arange(len(g)))), shape=(K * M, len(g))) @ F)
+
+    sums = sum(share_out(of_map, list(groups.T)))
+    gain = (sums[:, -1] + 0.5 * np.einsum("ij,ij->i", sums[:, :-2], sums[:, :-2]) / np.maximum(sums[:, -2], 1e-12)).reshape(K, M)
+    best = sorted(((float(gain[k, g]), k, int(g)) for k, g in enumerate(gain.argmax(axis=1)) if gain[k, g] > price), reverse=True)
+    return [np.flatnonzero((c.z == k) & np.any(groups == g, axis=1)) for _, k, g in best[:most]]
+
+
+class _Candidates:
+    """Structures grown from the strongest seeds, and from other starts, best first; a few are kept in hand because the strongest seed is not always the best start."""
+
+    def __init__(self, c: _Cells, t: _Contacts, free: np.ndarray, starts: list[np.ndarray] = (), hand: int = 3):
         self.c, self.t, self.free, self.n = c, t, free, hand
         self.T, self.hand = np.where(free, _seeds(c, t), -np.inf), []
+        self.others = [g for g in (_grow(c, t, q[free[q]], free) for q in starts if free[q].any()) if len(g[2])]
 
     def best(self) -> tuple[float, np.ndarray, np.ndarray]:
-        self.hand = [g for g in self.hand if self.free[g[2]].all()]
+        self.hand, self.others = ([g for g in of if self.free[g[2]].all()] for of in (self.hand, self.others))
         while len(self.hand) < self.n:
             i = int(np.argmax(self.T))
             if not np.isfinite(self.T[i]):
@@ -412,7 +466,7 @@ class _Candidates:
             if len(g[2]):
                 self.T[self.t.around(g[2])] = -np.inf
                 self.hand.append(g)
-        return max(self.hand, key=lambda g: g[0], default=(-np.inf, None, None))
+        return max(self.hand + self.others, key=lambda g: g[0], default=(-np.inf, None, None))
 
     def drop(self, cells: np.ndarray) -> None:
         near = self.t.around(cells)
@@ -420,12 +474,16 @@ class _Candidates:
         self.T[near] = -np.inf
 
 
-def _extent(c: _Cells, t: _Contacts, m: np.ndarray):
-    """All cells that belong to a structure of profile m: cells, piece of every cell, gain and size of every piece."""
-    e = c.own - c.cost(m)
+def _extent(c: _Cells, t: _Contacts, cost: np.ndarray, p: np.ndarray | None = None):
+    """
+    All cells that belong to a structure in which each would cost this much: cells, piece of every cell, gain and size of every piece. p: the cell that stands
+    at every place, if cells have traded places.
+    """
+    e = c.own - cost if p is None else (c.own - cost)[p]
     ix = np.flatnonzero(e > -NEIGHBOURS)
-    e = e[ix]
     q = np.zeros(t.n)
+    q[ix] = (t.mean @ e)[ix] > 0.0
+    e = e[ix]
     r, j, wt = t.rows(ix)
     same = c.z[j] == c.z[ix[r]]
     for _ in range(25):
@@ -435,64 +493,108 @@ def _extent(c: _Cells, t: _Contacts, m: np.ndarray):
         if change < 1e-2:
             break
     ix = ix[q[ix] > 0.5]
-    lab, g = _pieces_worth(c, t, ix, c.cost(m, ix))
+    who = ix if p is None else p[ix]
+    lab, g = _pieces_worth(c, t, ix, cost[who], who)
     return ix, lab, g, np.bincount(lab, minlength=len(g)).astype(np.float64)
 
 
-def _witnesses(c: _Cells, t: _Contacts) -> np.ndarray:
+class _Border:
     """
-    Neighbours share deviations that have nothing to do with their domain, so the cells of a patch are not independent witnesses.
-    For every pair of domains: squared sum of the residuals of a cell and its contacts, in the direction from one profile to the other, over
-    what independent cells would give; measured inside the domains, where every contact is of the same domain.
+    On which side of a border a cell is. A cell's own values speak for the side whose profile they have, but only as far as the tissue really makes a step
+    there. The steps are measured, not assumed: what remains of the cells after their surroundings are taken away (4 rounds of averaging) is
+    explained by the domains of their CONTACTS. On a slope nothing remains to be explained, and the borders stay where the maps agree; at a sharp
+    border it is the whole difference of the two profiles.
     """
-    inside, K = np.flatnonzero(t.inside(c.z)), len(c.m)
-    if len(inside) <= c.m.shape[1]:
-        return np.ones((K, K))
-    v = (t.B @ (c.s[:, None] * c.rho))[inside]
-    Q = v.T @ v / float((t.B @ (c.s**2))[inside].sum())
-    d = c.m[None] - c.m[:, None]
-    n = np.einsum("abi,abi->ab", d, d)
-    return np.where(n > 0.0, np.einsum("abi,ij,abj->ab", d, Q, d) / np.where(n > 0.0, n, 1.0), 1.0)
 
+    def __init__(self, Z: np.ndarray, s: np.ndarray, t: _Contacts, z: np.ndarray, K: int):
+        n = len(z)
+        H = sp.csr_matrix((np.ones(n), (np.arange(n), z)), shape=(n, K))
+        ss = np.maximum(np.asarray(H.T @ (s * s)).ravel(), 1e-9)
+        m = np.asarray(H.T @ (s[:, None] * Z)) / ss[:, None]
+        rho = Z - s[:, None] * m[z]
+        w, V = np.linalg.eigh(rho.T @ rho / n)
+        T = V / np.sqrt(np.maximum(w, 1e-9 * max(float(w[-1]), 1e-300)))
+        _, d, Vt = np.linalg.svd((m - m.mean(axis=0)) @ T, full_matrices=False)
+        self.T = T @ Vt[d > 1e-6 * max(float(d[0]), 1e-300)].T             # only the directions in which the domains differ
+        self.m, rho = m @ self.T, rho @ self.T
+        X = Z @ self.T
+        # steps: high-passed cells against high-passed domains, with the domains of the contacts as instruments
+        E = H.toarray()
+        F = t.averaged(np.hstack([s[:, None] * X, (s * s)[:, None], E]), FINEST)
+        r = X.shape[1]
+        high = X - s[:, None] * F[:, :r] / np.maximum(F[:, [r]], 1e-9)
+        own, near = E - F[:, r + 1 :], np.asarray(t.W @ E) / np.maximum(t.total, 1e-9)[:, None] - F[:, r + 1 :]
+        alone = t.total <= 0.0
+        near[alone] = 0.0
+        C = (near * s[:, None]).T @ (own * s[:, None])
+        C += (1e-3 * max(float(np.trace(C)), 0.0) / K + 1e-12) * np.eye(K)
+        self.step = np.linalg.solve(C, (near * s[:, None]).T @ high)
+        # evidence per unit of the projection on the way from one profile to another
+        D = self.m[None] - self.m[:, None]                                    # [a, b]: from a to b
+        self.d2 = np.einsum("abi,abi->ab", D, D)
+        self.rise = 0.5 * np.einsum("abi,abi->ab", D, self.step[None] - self.step[:, None])
+        A = np.clip(self.rise, 0.0, 0.5 * self.d2)
+        size = np.bincount(z, minlength=K)
+        v = np.stack([np.einsum("bi,ij,bj->b", D[a], rho[z == a].T @ rho[z == a] / max(int(size[a]), 1), D[a]) for a in range(K)])
+        self.slope = 2.0 * A / np.maximum(np.maximum(v, v.T), np.maximum(self.d2, 1e-300))
+        self.share = float(np.sum(2.0 * A) / max(np.sum(self.d2), 1e-300))
 
-def _moves(c: _Cells, t: _Contacts, share: np.ndarray):
-    """Patches at borders that would change sides: cells, new domain and piece of every cell, gain and size of every piece."""
-    z, D, K = c.z, c.costs(), len(c.m)
-    D = (D - D[np.arange(t.n), z][:, None]) / share[z]
-    R = np.zeros((t.n, K))
-    R[np.arange(t.n), z] = 1.0
-    # cells that would stay with a chance of 99 % even if all their neighbours were of the other domain need not be looked at
-    may = np.partition(D, 1, axis=1)[:, 1] < NEIGHBOURS * t.total + 5.0          # the smallest is at most 0: its own
-    may |= D.min(axis=1) < 0.0
-    ix = np.flatnonzero(may)
-    for _ in range(20):
-        P = -D[ix] + NEIGHBOURS * (t.W[ix] @ R)
-        P -= P.max(axis=1, keepdims=True)
-        P = np.exp(P)
-        P /= P.sum(axis=1, keepdims=True)
-        change = np.abs(P - R[ix]).max(axis=1)
-        R[ix] = P
-        moving = ix[change > 1e-2]
-        if len(moving) == 0:
-            break
-        ix = t.around(moving)
-        ix = ix[may[ix]]
-    to = R.argmax(axis=1)
-    ix = np.flatnonzero(to != z)
-    to = to[ix]
-    if len(ix) == 0:
-        return ix, to, ix, np.zeros(0), np.zeros(0)
-    lab, n = t.pieces(ix, to)
-    r, j, _ = t.rows(ix)
-    touch = np.bincount(lab[r], z[j] == to[r], n) > 0
-    g = t.gains(D[ix, z[ix]] - D[ix, to], z, ix, to, lab, n)
-    return ix, to, lab, np.where(touch, g, -np.inf), np.bincount(lab, minlength=n).astype(np.float64)
+    def edge(self, k: int, hosts: np.ndarray) -> float:
+        """How much of the difference between domain k and its surroundings is a step at its edge, and no slope; hosts: cells that each other domain would have without it."""
+        return float(np.clip(np.sum(hosts * self.rise[: len(hosts), k]) / max(float(np.sum(hosts * 0.5 * self.d2[: len(hosts), k])), 1e-300), 0.0, 1.0))
+
+    def _own(self, Z: np.ndarray, s: np.ndarray, z: np.ndarray) -> np.ndarray:
+        """What the values of every cell say for its leaving its domain for every other one."""
+        X = Z @ self.T
+        L = s[:, None] * (X @ self.m.T) - 0.5 * (s**2)[:, None] * np.einsum("ij,ij->i", self.m, self.m)[None]
+        L = L - L[np.arange(len(z)), z][:, None]
+        half = 0.5 * (s**2)[:, None] * self.d2[z]
+        return self.slope[z] * np.clip(L, -half, half)                        # no cell counts for more than one with exactly the profile of a domain
+
+    @staticmethod
+    def _said(A: np.ndarray) -> np.ndarray:
+        """What the maps say, of which A is the share for every domain (and one more map, that knows nothing)."""
+        return np.log((MAPS * A + 1.0 / A.shape[1]) / (MAPS + 1.0))
+
+    def listen(self, Z: np.ndarray, s: np.ndarray, t: _Contacts, z: np.ndarray, A: np.ndarray) -> None:
+        """
+        The maps are no independent witnesses: near a border they err together. How much less their word counts than it would if they were is measured: it is
+        what makes the values of the cells most likely, given their contacts (Z: as programs see cells that they were not made of).
+        """
+        own, said = self._own(Z, s, z), self._said(A)
+        votes = NEIGHBOURS * np.asarray(t.W @ sp.csr_matrix((np.ones(len(z)), (np.arange(len(z)), z)), shape=A.shape).toarray())
+        at = np.flatnonzero(votes.max(axis=1) < votes.sum(axis=1) - 1e-9)      # only cells at borders can tell
+        own, said, votes = own[at], said[at], votes[at]
+        total = lambda F: float(np.sum(np.logaddexp.reduce(F, axis=1)))  # noqa: E731
+        self.trust = float(minimize_scalar(lambda b: total(b * said + votes) - total(own + b * said + votes), bounds=(0.0, 1.0), method="bounded").x) if len(at) else 1.0
+
+    def moved(self, Z: np.ndarray, s: np.ndarray, t: _Contacts, z: np.ndarray, A: np.ndarray, sweeps: int = 50) -> np.ndarray:
+        """Domains of the cells: what their own values say, what the maps say, and what their contacts are."""
+        L = self._own(Z, s, z) + self.trust * self._said(A)
+        R, ix = A.copy(), np.arange(len(z))
+
+        def some(at: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            Q = _softmax(L[at] + NEIGHBOURS * (t.W[at] @ R))
+            return Q, np.abs(Q - R[at]).max(axis=1) > 1e-2
+
+        for _ in range(sweeps):
+            Q, moving = (np.concatenate(q) for q in zip(*share_out(some, [ix[b] for b in blocks_of(len(ix))])))
+            R[ix] = 0.5 * (R[ix] + Q)
+            if not moving.any():
+                break
+            ix = t.around(ix[moving])
+        return R.argmax(axis=1)
 
 
 def _just_below(gain: np.ndarray, g: float) -> float:
     """Half way to the next smaller gain, so that rounding cannot change what is accepted."""
     less = gain[(gain < g) & np.isfinite(gain)]
     return 0.5 * (g + float(less.max())) if len(less) and less.max() > 0.0 else 0.5 * g
+
+
+def _price(r: int, n: int) -> float:
+    """What the evidence for a profile of r numbers has to exceed among n cells (Schwarz)."""
+    return 0.5 * r * np.log(n)
 
 
 def _worth(c: _Cells, t: _Contacts, cells: np.ndarray) -> float:
@@ -580,15 +682,15 @@ def _dissolve(c: _Cells, t: _Contacts, k: int, small: int | None = None) -> tupl
     return -float(t.gains(c.own[ix] - D[np.arange(len(ix)), to], c.z, ix, to, np.zeros(len(ix), dtype=np.int64), 1)[0]), z2
 
 
-def _least_supported(c: _Cells, t: _Contacts, first: int) -> tuple[float, int]:
-    """Which of the first domains is the one whose deletion loses the least evidence, and how much that is."""
+def _least_supported(c: _Cells, t: _Contacts, first: int, than: float = np.inf) -> tuple[float, int]:
+    """Which of the first domains is the one whose deletion loses the least evidence, and how much that is; (than, -1) if none loses less than that."""
     n, z, K = t.n, c.z, len(c.m)
     r, j, w = t.rows(np.arange(n))
     out = np.bincount(z[r], w * (z[r] != z[j]), K)
     D = c.costs()
     D[np.arange(n), z] = np.inf
     bound = np.bincount(z, D.min(axis=1) - c.own, K) - NEIGHBOURS * out        # neighbours can give back no more than this
-    best = (np.inf, -1)
+    best = (than, -1)
     for k in np.argsort(bound[:first], kind="stable"):
         if bound[k] >= best[0]:
             break
@@ -604,124 +706,151 @@ class FineStep:
         self.found: list[dict] = []
         self.last = self.first = None
 
-    def fit(self, Z, Z_free, s, W, z, K, strata, order, add: bool) -> tuple[np.ndarray, int]:
+    def fit(self, Z, Z_free, s, W, z, A, groups, strata, add: bool) -> "FineStep":
         """
-        Z: cells x programs, unsmoothed; Z_free: the same as programs see every cell that it had no part in; s: signal per cell; W: neighbour weights;
-        z: domains 0..K-1; strata: sample of every cell; order: cell order that does not depend on the order of the input; add: a small structure is
-        one domain more unless it leaves nothing of another, otherwise it has to replace one. What there is is decided on Z_free, where it lies on Z, as
-        apply() has it.
-        Returns the domains and their number.
+        Looks for small structures. Z: cells x programs, unsmoothed; Z_free: the same as programs see every cell that it had no part in; s: signal per cell;
+        W: neighbour weights; z: domains 0..K-1; A: chance of every domain for every cell as the maps have it; groups: group of every cell in every map;
+        strata: sample of every cell; add: a small structure is one domain more unless it leaves nothing of the domain it was in, otherwise it has to replace
+        one. What there is is decided on Z_free, where it lies on Z, as apply() has it.
         """
-        self.add = add
-        n = len(z)
-        if K < 2 or W.nnz == 0:
-            return z, K
-        Z, Z_free, s, z, strata = Z[order], Z_free[order], s[order], z[order], strata[order]
-        t = _Contacts(W[order][:, order])
-        c = _Cells(Z, s, z, K, t)
+        self.add, t = add, _Contacts(W)
+        c = _Cells(Z, s, z, A.shape[1], t)
         self.first = c.T, c.m, c.P
-        z, K = self._structures(Z, Z_free, s, t, z, K, strata, order)
-        z, K = self._borders(Z, s, t, z, K, strata)
-        c = _Cells(Z, s, z, K, t)
+        z, A = self._structures(Z, Z_free, s, t, z, A, groups, strata)
+        z, A = self._unneeded(Z, Z_free, s, t, z, A)
+        self._at = Z, Z_free, s, t, z, A
+        return self
+
+    def finish(self) -> np.ndarray:
+        """Settles the borders and returns the domains."""
+        Z, Z_free, s, t, z, A = self._at
+        del self._at
+        z = self._borders(Z, Z_free, s, t, z, A)
+        c = _Cells(Z, s, z, A.shape[1], t)
         self.last = c.T, c.m, c.P
-        out = np.empty(n, dtype=np.int64)
-        out[order] = z
-        return out, K
+        return z
 
-    def _borders(self, Z, s, t: _Contacts, z, K, strata) -> tuple[np.ndarray, int]:
-        rng = np.random.default_rng([3, 718, len(self.steps)])
-        for _ in range(10):
-            c = _Cells(Z, s, z, K, t)
-            share, inside = _witnesses(c, t), t.inside(z)
-            cut = _cut(_moves(c, t, share)[3:], (_moves(c.shuffled(_as_inside(strata * K + z, inside, rng)), t, share)[3:] for _ in range(SHUFFLES)))
-            if not np.isfinite(cut):
+    def directions(self) -> np.ndarray:
+        """Directions in which the domains differ (columns); the noise inside the domains is of size one in each."""
+        T, m, _ = self.last
+        _, d, Vt = np.linalg.svd(m - m.mean(axis=0), full_matrices=False)
+        return T @ Vt[d > 1e-6 * max(float(d[0]), 1e-300)].T
+
+    def _borders(self, Z, Z_free, s, t: _Contacts, z, A) -> np.ndarray:
+        """Two turns: with the profiles of the domains as they are, and with those of the domains that this gives."""
+        turns = []
+        for _ in range(2):
+            b = _Border(Z, s, t, z, A.shape[1])
+            b.listen(Z_free, s, t, z, A)
+            z2 = b.moved(Z, s, t, z, A)
+            if len(np.unique(z2)) < A.shape[1]:
                 break
-            step = ("border", (c.T, c.m, c.P), share, cut)
-            z2 = _apply(step, Z, s, t, z)
-            if len(np.unique(z2)) < K:
-                break
-            self.steps.append(step)
+            turns.append(b)
             z = z2
-        return z, K
+        if turns:
+            self.steps.append(("border", turns))
+        return z
 
-    def _structures(self, Z, Z_free, s, t: _Contacts, z, K, strata, order) -> tuple[np.ndarray, int]:
-        rng, free = np.random.default_rng([3, 717]), np.ones(t.n, dtype=bool)
-        level = c = None
-        most = K if self.add else 64              # more small structures than domains: not a tissue of domains
+    def _structures(self, Z, Z_free, s, t: _Contacts, z, A, groups, strata) -> tuple[np.ndarray, np.ndarray]:
+        """Structures, best first."""
+        rng, free, K = np.random.default_rng([3, 717]), np.ones(t.n, dtype=bool), A.shape[1]
+        level, c, price = None, None, _price(Z.shape[1], t.n)
+        most = K if self.add else 64                                  # more small structures than domains: not a tissue of domains
         for _ in range(64):
             if len(self.steps) >= most:
                 break
             if c is None:
                 c = _Cells(Z_free, s, z, K, t)
                 turns = [_trade_places(strata * K + z, rng) for _ in range(SHUFFLES)]
-                cand = _Candidates(c, t, free)
-            if level is None:            # what the best structure of a shuffled tissue is worth, and the price of a profile (Schwarz)
-                level = _next_max([max(_Candidates(c.shuffled(p), t, free).best()[0], 0.0) for p in turns]) + 0.5 * Z.shape[1] * np.log(t.n)
+                cand = _Candidates(c, t, free, _parts(c, groups, price))
+            if level is None:            # what the best structure of a shuffled tissue is worth, and the price of a profile
+                level = _next_max([max(_Candidates(c.shuffled(p), t, free).best()[0], 0.0) for p in turns]) + price
             gain, m, core = cand.best()
             if not gain > level:
                 break
             if not _needs_own(c, core, level):
                 cand.drop(core)
                 continue
-            cells, worth, gone = self._judge(Z_free, s, t, c, m, level, turns)
-            cand.drop(np.union1d(core, cells))
+            cells = self._all_like(t, c, m, level, turns)
+            worth, gone = self._judge(Z_free, s, t, c, cells, level, self.add) if len(cells) else (0.0, None)
             step = None if gone is None else self._place(Z, s, t, z, K, cells, gone, level, turns)
-            z2 = z if step is None else _apply(step, Z, s, t, z)
+            z2, A2 = (z, A) if step is None else _apply(step, Z, s, t, z, A)
             if len(np.unique(z2)) < K + int(step is not None and gone < 0):          # it was all there is of a domain
                 step = None
             if len(cells):
-                self.found.append(dict(cells=np.sort(order[cells]), worth=worth, level=level, used=step is not None))
-            if step is not None:
+                self.found.append(dict(cells=np.sort(cells), worth=worth, level=level, used=step is not None))
+            if step is None:
+                cand.drop(np.union1d(core, cells))
+            else:
                 self.steps.append(step)
-                z = z2
-                K, c = K + int(gone < 0), None
-        return z, K
+                z, A = z2, A2
+                K, c, level = K + int(gone < 0), None, None
+        return z, A
 
-    def _judge(self, Z, s, t: _Contacts, c: _Cells, m, level: float, turns: list) -> tuple[np.ndarray, float, int | None]:
-        """All cells of the structure with profile m, what it is worth, and the domain that it replaces (-1: none, it is one more; None: it is not worth it)."""
-        ix, lab, g, size = _extent(c, t, m)
-        K = len(c.m)
+    def _unneeded(self, Z, Z_free, s, t: _Contacts, z, A) -> tuple[np.ndarray, np.ndarray]:
+        """Where the number of domains is not given, one that is worth less than its profile costs is none."""
+        while self.add and A.shape[1] > 1:
+            k = _least_supported(_Cells(Z_free, s, z, A.shape[1], t), t, A.shape[1], _price(Z.shape[1], t.n))[1]
+            if k < 0:
+                break
+            c = _Cells(Z, s, z, A.shape[1], t)
+            self.steps.append(("less", (c.T, c.m, c.P), k))
+            z, A = _apply(self.steps[-1], Z, s, t, z, A)
+        return z, A
+
+    @staticmethod
+    def _all_like(t: _Contacts, c: _Cells, m: np.ndarray, level: float, turns: list) -> np.ndarray:
+        """All cells of the structure with profile m, or none if they do not need it."""
+        cost = c.cost(m)
+        ix, lab, g, size = _extent(c, t, cost)
         if not g.max(initial=0.0) > 0.0:
-            return ix[:0], 0.0, None
-        cells = ix[(g >= _least_piece((g, size), (_extent(c.shuffled(p), t, m)[2:] for p in turns), level))[lab]]
-        if not _needs_own(c, cells, level):
-            return ix[:0], 0.0, None
-        worth, c2 = _worth(c, t, cells), c.with_domain(Z, t, cells)
-        gone = _least_supported(c2, t, K)[1]
+            return ix[:0]
+        cells = ix[(g >= _least_piece((g, size), (_extent(c, t, cost, p)[2:] for p in turns), level))[lab]]
+        return cells if _needs_own(c, cells, level) else ix[:0]
+
+    @staticmethod
+    def _judge(Z, s, t: _Contacts, c: _Cells, cells: np.ndarray, level: float, add: bool) -> tuple[float, int | None]:
+        """What these cells are worth as a domain, and the domain that they replace (-1: none, they are one more; None: it is not worth it)."""
+        # Neighbours that slide away together from the rest of their domain look like a structure too. One that is one has an edge
+        K, c2 = len(c.m), c.with_domain(Z, t, cells)
+        edge = _Border(Z, s, t, c2.z, K + 1).edge(K, np.bincount(c.z[cells], minlength=K).astype(np.float64))
+        worth = edge * _worth(c, t, cells)
+        if not worth > level:
+            return worth, None
+        if add:                              # what is left of the domain that it was in may be nothing but the rest of it
+            gone = int(np.bincount(c.z[cells], minlength=K).argmax())
+            return worth, gone if _dissolve(c2, t, gone, K)[0] < level else -1
+        gone = _least_supported(c2, t, K, worth)[1]
+        if gone < 0:
+            return worth, None
         lost = _dissolve(c2, t, gone, K)[0]
-        if self.add:                         # what is left of a domain that was made of this structure and of others is no domain
-            return cells, worth, gone if lost < level else -1
         # K domains have K profiles. If domain `gone` does not need its own, because its cells are of the kinds of other domains, the structure can have
         # this profile without being a domain
         ix = np.flatnonzero(c2.z == gone)
         need = float(np.sum(c2.costs(ix, without=gone)[:, gone] - c2.own[ix]))
-        return cells, worth, gone if min(worth, _worth_apart(c, t, cells) + need) > lost else None
+        return worth, gone if min(worth, edge * _worth_apart(c, t, cells) + need) > lost else None
 
     @staticmethod
     def _place(Z, s, t: _Contacts, z, K, cells: np.ndarray, gone: int, level: float, turns: list) -> tuple | None:
         """The step that makes these cells, and all like them, a domain (in place of domain `gone`)."""
         c = _Cells(Z, s, z, K, t)
         m = s[cells] @ c.X[cells] / float(s[cells] @ s[cells])
-        ix, lab, g, size = _extent(c, t, m)
+        cost = c.cost(m)
+        ix, lab, g, size = _extent(c, t, cost)
         if not g.max(initial=0.0) > 0.0:
             return None
-        g_min = _least_piece((g, size), (_extent(c.shuffled(p), t, m)[2:] for p in turns), level)
+        g_min = _least_piece((g, size), (_extent(c, t, cost, p)[2:] for p in turns), level)
         if gone < 0:
             return "small", (c.T, c.m, c.P), m, g_min, None, None
         c2 = c.with_domain(Z, t, ix[(g >= g_min)[lab]])
         return "small", (c.T, c.m, c.P), m, g_min, gone, (c2.T, c2.m, c2.P)
 
-    def apply(self, Z, s, W, z, order) -> np.ndarray:
+    def apply(self, Z, s, W, z, A) -> np.ndarray:
         """The same steps, with the profiles and levels found by fit()."""
-        if not self.steps:
-            return z
-        Zo, so, zo = Z[order], s[order], z[order]
-        t = _Contacts(W[order][:, order])
+        t = _Contacts(W) if self.steps else None
         for step in self.steps:
-            zo = _apply(step, Zo, so, t, zo)
-        out = np.empty(len(z), dtype=np.int64)
-        out[order] = zo
-        return out
+            z, A = _apply(step, Z, s, t, z, A)
+        return z
 
     def nearest(self, Z, s, first: bool = False) -> np.ndarray:
         """Domain of single cells without a tissue around them; first: among the domains that fit() started from."""
@@ -729,24 +858,39 @@ class FineStep:
         return _Cells(Z, s, np.zeros(len(Z), dtype=np.int64), len(model[1]), None, *model).costs().argmin(axis=1)
 
 
-def _apply(step: tuple, Z, s, t: _Contacts, z: np.ndarray) -> np.ndarray:
+def _apply(step: tuple, Z, s, t: _Contacts, z: np.ndarray, A: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     kind, model = step[:2]
+    if kind == "border":
+        for b in model:
+            z = b.moved(Z, s, t, z, A)
+        return z, A
     K, z2 = len(model[1]), z.copy()
     c = _Cells(Z, s, z, K, None, *model)
-    if kind == "border":
-        share, cut = step[2:]
-        ix, to, lab, g, _ = _moves(c, t, share)
-        if len(ix):
-            ok = (g >= cut)[lab]
-            z2[ix[ok]] = to[ok]
-        return z2
+    if kind == "less":
+        k = step[2]
+        z2, A = _dissolve(c, t, k)[1], A.copy()
+        A[np.arange(t.n), z2] += A[:, k]
+        return z2 - (z2 > k), np.delete(A, k, axis=1)
     profile, g_min, gone, model = step[2:]
-    ix, lab, g, _ = _extent(c, t, profile)
-    if len(ix) == 0:
-        return z2
-    z2[ix[(g >= g_min)[lab]]] = K
+    ix, lab, g, _ = _extent(c, t, c.cost(profile))
+    if len(ix) > 0:
+        z2[ix[(g >= g_min)[lab]]] = K
     if gone is None:
-        return z2
-    z3 = _dissolve(_Cells(Z, s, z2, K + 1, None, *model), t, gone, K)[1]
-    z3[z3 == K] = gone
-    return z3
+        return z2, (np.hstack([A, np.zeros((t.n, 1))]) if len(ix) == 0 else _shown_to(A, t, z2 == K))
+    return _replaced(_Cells(Z, s, z2, K + 1, None, *model), t, gone, A, K)
+
+
+def _shown_to(A: np.ndarray, t: _Contacts, new: np.ndarray) -> np.ndarray:
+    """What the maps say, with one more domain. They do not show it: how sure its border is follows from the width of the finest of them."""
+    there = t.averaged(new.astype(np.float64)[:, None], FINEST)
+    return np.hstack([(1.0 - there) * A, there])
+
+
+def _replaced(c: _Cells, t: _Contacts, gone: int, A: np.ndarray, small: int | None) -> tuple[np.ndarray, np.ndarray]:
+    """The last domain of c in place of the domain `gone`, whose cells, and what the maps said for it, go to the others."""
+    K = len(c.m) - 1
+    A, z = _shown_to(A, t, c.z == K), _dissolve(c, t, gone, small)[1]
+    A[np.arange(t.n), z] += A[:, gone]
+    A[:, gone] = A[:, K]
+    z[z == K] = gone
+    return z, A[:, :K]

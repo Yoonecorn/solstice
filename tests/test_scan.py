@@ -12,7 +12,7 @@ def _search(X, dec, z, known=None):
     known = np.linalg.qr(np.random.default_rng(9).normal(size=(g, 2)))[0] if known is None else known
     return hot_programs(
         lambda ix: (sp.csr_matrix(X[ix]), np.zeros((len(ix), 1))), np.zeros((1, g)), np.ones(g), np.ones(n), lambda A: X.T @ A, known,
-        dec.G0, dec.coords, np.ones(n), z, np.zeros(n, dtype=np.int64), np.arange(n),
+        dec.G0, dec.coords, np.ones(n), z, np.zeros(n, dtype=np.int64),
     )
 
 

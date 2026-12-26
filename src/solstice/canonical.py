@@ -6,6 +6,8 @@ import numpy as np
 from scipy.spatial import cKDTree
 import scipy.sparse as sp
 
+from .solver import blocks_of, share_out
+
 
 def canonical_cell_order(
     coords: np.ndarray,
@@ -24,6 +26,32 @@ def canonical_cell_order(
     if samples is not None:
         keys.append(np.asarray(samples))
     return np.lexsort(tuple(keys)).astype(np.int64)
+
+
+def in_one_order(X: np.ndarray | sp.spmatrix, cells: np.ndarray | None, genes: np.ndarray | None = None) -> tuple[np.ndarray | sp.csr_matrix, np.ndarray]:
+    """
+    The matrix with its rows in the order `cells` (None: as they are) and its columns in the order `genes`, and this order. If none is given, genes are sorted by
+    their sums over the cells, plain and with weights of chance. These sums run over the cells as they are sorted now: whatever order rows and columns have
+    in the input, the result is the same to the last bit.
+    """
+    n, X = X.shape[0], X.tocsr() if sp.issparse(X) else np.asarray(X)
+    cells = np.arange(n) if cells is None else cells
+    if genes is None:
+        W = np.column_stack([np.ones(n), np.random.default_rng([9, 717]).random(n)])
+        plain, chance = sum(share_out(lambda b: np.asarray(X[cells[b]].T @ W[b], dtype=np.float64), blocks_of(n))).T
+        genes = np.lexsort((chance, plain))
+    if not sp.issparse(X):
+        return X[np.ix_(cells, genes)], genes
+    place = np.empty(len(genes), dtype=X.indices.dtype)
+    place[genes] = np.arange(len(genes))
+
+    def part(b: slice) -> sp.csr_matrix:
+        P = X[cells[b]]
+        P = sp.csr_matrix((P.data, place[P.indices], P.indptr), shape=P.shape)
+        P.sum_duplicates()
+        return P
+
+    return sp.vstack(share_out(part, blocks_of(n)), format="csr"), genes
 
 
 def compact_groups(coords: np.ndarray, part: np.ndarray, order: np.ndarray, most: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -394,22 +422,8 @@ def recover_exact_counts(
     return None, {"verified": False, "log1p": inf1, "linear": inf2}
 
 
-def eb_library_size(lib: np.ndarray) -> tuple[np.ndarray, float, float]:
-    """Exact zero-constant Poisson-Gamma Empirical-Bayes posterior mean library size.
-    Under L_i | L_i* ~ Poisson(L_i*), excess variance tau^2 = max(0, Var(L) - E[L]) gives
-    exact Bayes shrinkage weight w_L = tau^2 / Var(L). Returns (lib_eb, w_L, L_bar).
-    """
-    L = np.maximum(np.asarray(lib, dtype=np.float64), 0.0)
-    L_bar = float(np.mean(L))
-    if L_bar <= 1e-12:
-        return np.ones_like(L), 0.0, 1.0
-    v_L = float(np.var(L))
-    w_L = max(0.0, v_L - L_bar) / max(v_L, 1e-12)
-    return w_L * L + (1.0 - w_L) * L_bar, float(w_L), L_bar
-
-
 from scipy.special import gammaincc, ndtr
-from scipy.stats import chi2, norm, qmc
+from scipy.stats import chi2, norm
 
 try:
     import torch as _torch
@@ -447,43 +461,6 @@ def canonical_spatial_scales(coords: np.ndarray, sample_for_h0: int | None = Non
     """
     del sample_for_h0, seed
     return _site_scales(coords)[:3]
-
-
-def fit_kme_rff_lift(Z: np.ndarray, seed: int = 0, order: np.ndarray | None = None) -> dict:
-    """Deterministic Characteristic Kernel Mean Embedding (Sobol QMC Fourier features) with median-distance bandwidth."""
-    del seed
-    N, r = Z.shape
-    sub_n = min(N, 1024)
-    if N > sub_n:
-        pos = np.linspace(0, N - 1, sub_n, dtype=np.int64)
-        idx = order[pos] if order is not None else pos
-    else:
-        idx = order if order is not None else np.arange(N)
-    Zs = Z[idx]
-    d2 = np.sum((Zs[:, None, :] - Zs[None, :, :]) ** 2, axis=2)
-    triu = d2[np.triu_indices(sub_n, k=1)]
-    sigma_Z = float(np.sqrt(max(float(np.median(triu)), 1e-8)))
-
-    K_sub = np.exp(-0.5 * d2 / (sigma_Z ** 2))
-    eig = np.maximum(np.linalg.eigvalsh(K_sub)[::-1], 0.0)
-    eff_rank = int(np.searchsorted(np.cumsum(eig) / (np.sum(eig) + 1e-12), 0.95)) + 1
-    M_pairs = int(np.clip(eff_rank, 16, 48))
-
-    # Deterministic power-of-2 Sobol quasi-Monte Carlo sequence (zero RNG, zero seed drift, zero balance warnings)
-    m_pow = int(np.ceil(np.log2(M_pairs + 1)))
-    eng = qmc.Sobol(d=r + 1, scramble=False)
-    pts = np.clip(eng.random_base2(m=m_pow)[1 : M_pairs + 1], 1e-6, 1.0 - 1e-6)
-    W = (norm.ppf(pts[:, :r]).T) / sigma_Z
-    b = pts[:, r] * (2.0 * np.pi)
-    phi = transform_kme_rff(Z, {"W": W, "b": b, "sigma_Z": sigma_Z})
-    return {"phi": phi, "W": W, "b": b, "sigma_Z": sigma_Z, "M": phi.shape[1]}
-
-
-def transform_kme_rff(Z: np.ndarray, rff: dict) -> np.ndarray:
-    W, b = rff["W"], rff["b"]
-    proj = Z @ W + b[None, :]
-    M_pairs = W.shape[1]
-    return np.hstack([np.cos(proj), np.sin(proj)]) / np.sqrt(M_pairs)
 
 
 def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray, device: str = "cpu"):
@@ -850,3 +827,50 @@ def gkf_exact_metric_pvalues_vec(
         out = np.where(np.asarray(valid_mask, dtype=bool), out, 1.0)
     return out
 
+
+def maybe_recover_counts(X: np.ndarray | sp.spmatrix) -> tuple[np.ndarray | sp.spmatrix, bool]:
+    """Recover verified exact integer counts from log1p/log2/log10/linear normalized matrices.
+
+    Mathematically equivalent to recover_exact_counts(X) across every row/column order and
+    dense/sparse layout: validates finiteness/non-negativity on all values and uses a 512-row
+    densest-row probe solely to fast-exit genuinely non-integer continuous inputs (never skipping
+    on empty or binary_or_constant subsets). Returns (C_csr, True) only on verified recovery.
+    """
+    N = X.shape[0]
+    if N == 0 or X.shape[1] == 0:
+        return X, False
+    vals = X.data if sp.issparse(X) else np.asarray(X).ravel()
+    if vals.size == 0 or not np.all(np.isfinite(vals)) or float(np.min(vals)) < 0.0:
+        return X, False
+    Xp = None
+    if N > 512:
+        if sp.issparse(X):
+            Xc = X.tocsr(copy=True)
+            Xc.sum_duplicates()
+            Xc.eliminate_zeros()
+            nnz_r = np.diff(Xc.indptr)
+            nz = np.flatnonzero(nnz_r > 0)
+            if len(nz) > 512:
+                rsum = np.asarray(Xc[nz].sum(axis=1)).ravel()
+                Xp = Xc[nz[np.lexsort((-rsum, -nnz_r[nz]))[:512]]]
+        else:
+            Xd = np.asarray(X)
+            nnz_r = np.count_nonzero(Xd, axis=1)
+            nz = np.flatnonzero(nnz_r > 0)
+            if len(nz) > 512:
+                rsum = Xd[nz].sum(axis=1)
+                Xp = Xd[nz[np.lexsort((-rsum, -nnz_r[nz]))[:512]]]
+    for lb in (None, 2.0, 10.0):
+        if Xp is not None:
+            cp_r, p_info = recover_exact_counts(Xp, log_base=lb)
+            ambig = (
+                p_info.get("reason") in ("binary_or_constant", "non_finite_or_negative")
+                or (isinstance(p_info.get("log1p"), dict) and p_info["log1p"].get("reason") == "binary_or_constant")
+                or (lb is None and isinstance(p_info.get("linear"), dict) and p_info["linear"].get("reason") == "binary_or_constant")
+            )
+            if cp_r is None and not ambig:
+                continue
+        c_rec, info = recover_exact_counts(X, log_base=lb)
+        if c_rec is not None and info.get("verified", False):
+            return c_rec, True
+    return X, False

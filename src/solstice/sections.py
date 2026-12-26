@@ -32,14 +32,12 @@ MAX_WINDOWS = 2048     # windows used per section, and
 MAX_TOTAL = 16384      # in all sections together, which keeps many sections affordable
 
 
-def _windows(coords, idx, order, most):
+def _windows(coords, idx, most):
     """Gaussian windows around at most `most` evenly spread cells of one section: (centres, weights over its cells)."""
     c = coords[idx]
     tree = cKDTree(c)
-    rank = np.argsort(np.argsort(order[idx], kind="stable"), kind="stable")
-    seq = np.argsort(rank, kind="stable")
     n = len(idx)
-    pick = seq if n <= most else seq[np.unique(np.linspace(0, n - 1, most).round().astype(np.int64))]
+    pick = np.arange(n) if n <= most else np.unique(np.linspace(0, n - 1, most).round().astype(np.int64))
     h = WIDTH * max(float(np.median(tree.query(c[pick], k=min(7, n))[0][:, -1])), 1e-300)      # spacing = distance to the 6th neighbour
     D = cKDTree(c[pick]).sparse_distance_matrix(tree, CUT * h, output_type="coo_matrix")
     W = sp.csr_matrix((np.exp(-0.5 * (D.data / h) ** 2), (D.row, D.col)), shape=(len(pick), n))
@@ -98,16 +96,14 @@ class _Mixed:
         return best[1], best[2]
 
 
-def section_efficiencies(X, coords, sample_indices, order=None):
+def section_efficiencies(X, coords, sample_indices):
     """
     Log efficiency of every gene in every section (sections x genes), relative to the average section.
 
     X: counts, cells x genes (sparse). sample_indices: cells of every section.
-    order: canonical rank of every cell, so that the result does not depend on the order of the rows.
     """
     X = X.tocsr().astype(np.float64) if sp.issparse(X) else sp.csr_matrix(np.asarray(X, dtype=np.float64))
     coords = np.asarray(coords, dtype=np.float64)
-    order = np.arange(X.shape[0]) if order is None else np.asarray(order)
     S, G = len(sample_indices), X.shape[1]
     out = np.zeros((S, G))
     if S < 2 or X.nnz == 0:
@@ -115,7 +111,7 @@ def section_efficiencies(X, coords, sample_indices, order=None):
     depth = np.asarray(X.sum(axis=1)).ravel()
     p = np.asarray(X.sum(axis=0)).ravel() / depth.sum()
     Xs = [X[idx] for idx in sample_indices]
-    win = [_windows(coords, idx, order, min(MAX_WINDOWS, -(-MAX_TOTAL // S))) for idx in sample_indices]
+    win = [_windows(coords, idx, min(MAX_WINDOWS, -(-MAX_TOTAL // S))) for idx in sample_indices]
 
     # tissue: how root rates vary between places of the same section; noise: excess of single cells around their window
     share = [max(2, int(np.ceil(MAX_WINDOWS * len(w[0]) / sum(len(q[0]) for q in win)))) for w in win]

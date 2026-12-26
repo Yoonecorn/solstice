@@ -21,6 +21,7 @@ from scipy.special import ndtri
 
 from .arrays import Arrays, Level
 from .canonical import (
+    maybe_recover_counts,
     acat_combine,
     bh_fdr,
     canonical_cell_order,
@@ -394,6 +395,10 @@ def find_svgs(
         X = np.asarray(X)
     counts = bool(_allow_count_model and state_basis is None and is_raw_integer_counts(X))
     zero_one = bool(_allow_count_model and state_basis is None and not counts and is_binary_count_matrix(X))
+    if _allow_count_model and state_basis is None and (not counts) and (not zero_one):
+        X, counts = maybe_recover_counts(X)
+        if counts and sp.issparse(X):
+            X = X.tocsc()
     undivided = counts or zero_one
     if undivided and not sp.issparse(X):
         X = sp.csc_matrix(X)

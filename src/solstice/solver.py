@@ -42,6 +42,11 @@ def _controller() -> ThreadpoolController:
     return ThreadpoolController()
 
 
+def blocks_of(n: int, size: int = 65_536) -> list[slice]:
+    """n cells in blocks, at least one."""
+    return [slice(i, min(i + size, n)) for i in range(0, max(n, 1), size)]
+
+
 def share_out(task, items: list, crew: int | None = None) -> list:
     """[task(i) for i in items], on all cores (or on a smaller crew); whatever a task calls itself stays on one."""
     global _blas_depth, _blas_ctx
@@ -67,6 +72,20 @@ def share_out(task, items: list, crew: int | None = None) -> list:
             if _blas_depth == 0 and _blas_ctx is not None:
                 ctx, _blas_ctx = _blas_ctx, None
                 ctx.__exit__(None, None, None)
+
+
+def again(P: sp.csr_matrix, F: np.ndarray, times: int) -> np.ndarray:
+    """P F, so many times, in the precision of F; blocks of columns are shared out over the cores."""
+    P, out = sp.csr_matrix((P.data.astype(F.dtype), P.indices, P.indptr), shape=P.shape), np.empty_like(F)
+
+    def some(c: int) -> None:
+        X = np.ascontiguousarray(F[:, c : c + 8])
+        for _ in range(times):
+            X = P @ X
+        out[:, c : c + 8] = X
+
+    share_out(some, list(range(0, F.shape[1], 8)))
+    return out
 
 
 def _aggregates(K: sp.csr_matrix, smallest: int = 2000) -> list[sp.csr_matrix]:

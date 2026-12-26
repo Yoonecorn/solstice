@@ -10,7 +10,6 @@ def test_krylov_adjoint_at_most_one_block(monkeypatch, zero):
     rng = np.random.default_rng(332)
     n, g, k = 257, 48, 8
     a = np.zeros((n, g)) if zero else rng.normal(size=(n, g))
-    order = rng.permutation(n)
     widths = []
 
     def adjoint(q):
@@ -18,7 +17,7 @@ def test_krylov_adjoint_at_most_one_block(monkeypatch, zero):
         return a.T @ q
 
     monkeypatch.setattr(domains, "_ROW_CHUNK_ELEMS", 500)
-    u, s, vt = domains._block_krylov_svd(a.__matmul__, adjoint, n, g, k, order, n_steps=6, extra=4)
+    u, s, vt = domains._block_krylov_svd(a.__matmul__, adjoint, n, g, k, n_steps=6, extra=4)
     assert max(widths) <= k + 4
     assert u.shape == (n, k) and vt.shape == (k, g)
     expected = np.linalg.svd(a, compute_uv=False)[:k]

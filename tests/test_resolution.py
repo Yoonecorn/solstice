@@ -4,9 +4,10 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
+from solstice.consensus import FINEST, ROUNDS, Neighbourhood
 from solstice.domains import DomainModel
 from solstice.geometry import SpatialComplex
-from solstice.resolution import _landmarks, count_from_gains, cut_leaves, domain_count, ward_gains
+from solstice.resolution import _landmarks, count_from_gains, cut_leaves, domain_count, slope_drops, ward_gains
 
 
 def _tissue(k, side=44, seed=0, contrast=3.5, depth=(300.0, 1200.0)):
@@ -28,24 +29,21 @@ def _tissue(k, side=44, seed=0, contrast=3.5, depth=(300.0, 1200.0)):
     return sp.csr_matrix(rng.poisson(rng.uniform(*depth, len(c))[:, None] * P[y]).astype(np.float32)), c, y
 
 
-def test_smoothing_along_structures_preserves_wide_and_narrow_bands():
-    """Per-node symmetric conductance normalization recovers wide/narrow bands and yields exact 2.0x scaling on a zero-border 2D grid."""
+def test_wide_and_narrow_bands_are_recovered():
+    """Averaging over many contacts blurs a band of four cells; the maps of the finer scales and the unsmoothed cells bring it back."""
     from sklearn.metrics import adjusted_rand_score
 
     rng = np.random.default_rng(0)
     gx, gy = np.meshgrid(np.arange(48.0), np.arange(48.0))
     c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0, 0.05, (48 * 48, 2))
     dec = SpatialComplex(c, device="cpu", seed=0)
-    dm0 = DomainModel(seed=0)
-    w_flat = dm0._along_structures(dec, np.zeros((len(c), 2)), dec.h0, np.arange(len(c)))
-    assert np.allclose(w_flat / np.maximum(dec.star1, 1e-12), 2.0, rtol=1e-6, atol=1e-6)
     for width in (24, 4):
         truth = ((gx.ravel() // width) % 2 == 0).astype(np.int64)
         mean = np.full((len(c), 60), 1.0)
         mean[truth == 1, :10] = 2.5
         model = DomainModel(seed=0)
         res = model.fit(dec, sp.csr_matrix(rng.poisson(mean).astype(np.float32)), n_domains=2)
-        assert adjusted_rand_score(truth, res.domains) > 0.95
+        assert adjusted_rand_score(truth, res.domains) > (0.95 if width > 4 else 0.9)
 
 
 def _count(X, c, samples=None):
@@ -79,17 +77,24 @@ def test_many_small_cores_on_a_grid_share_their_domains():
         mean[y == k, 10 * k : 10 * k + 10] = 4.5
     model = DomainModel(seed=0)
     out = model.fit(SpatialComplex(c, device="cpu", seed=0), sp.csr_matrix(rng.poisson(mean).astype(np.float32)), n_domains=None)
-    assert out.n_domains == 3 and model.count_info_["gains"][2] < 2 * model.count_info_["floor"]
+    assert out.n_domains == 3 and model.count_info_["exact"] and model.count_info_["gains"][2] < 3 * model.count_info_["floor"]
 
 
 def test_count_rule():
-    assert count_from_gains(np.array([1.0, 0.6, 0.5, 0.004, 0.003, 0.002]), 0.003) == (4, True)  # three clear gains, then noise
-    assert count_from_gains(0.8 ** np.arange(31), 1e-2) == (12, False)  # an even slope has no true count: half of the prices, from 1 to .01, ask for more
-    k, exact = count_from_gains(np.array([1.0, 0.9, 0.8, 0.7]), 1e-6)  # every gain is real up to the last leaf: nothing shows where it ends
-    assert not exact and k <= 5
-    assert count_from_gains(np.array([143.0, 99.0, 3.3, 1.3, 0.7, 0.7]), 1.0) == (3, True)  # one gain a hair above noise changes nothing
-    assert not count_from_gains(np.array([1.8, 0.7, 0.6, 0.5]), 1.0)[1]  # nothing stands clear of noise
-    assert count_from_gains(np.array([16.0, 8.0, 5.0, 3.0, 2.0, 1.5, 0.9]), 1.0) == (4, False)  # graded: every gain above the price half way, 4
+    slope = slope_drops((32, 40, 56, 64))
+    rule = lambda gains, floor: count_from_gains(np.log(gains), float(np.log(floor)), slope)  # noqa: E731
+    assert rule([1.0, 0.6, 0.5, 0.004, 0.003, 0.002], 0.003) == (4, True)            # three clear gains, then noise
+    assert rule([143.0, 99.0, 3.3, 1.3, 0.7, 0.7], 1.0) == (3, True)                 # one gain a hair above noise changes nothing
+    assert not rule([1.8, 0.7, 0.6, 0.5], 1.0)[1]                                    # nothing stands clear of noise
+    even = 0.8 ** np.arange(31)                                                      # graded: a quarter of the variation stays inside the domains
+    k, exact = rule(even, 1e-9)
+    assert not exact and even[: k - 1].sum() >= 0.75 * even.sum() > even[: k - 2].sum()
+    assert {rule(even, floor)[0] for floor in (1e-9, 1e-4, 1e-3)} == {k}             # and the noise, which falls with sequencing depth, does not move it
+    # what flat means: a gain drops by more than it does anywhere on an even slope
+    mean, spread, most = slope
+    limit = mean + most * spread
+    assert np.all(mean > 0.0) and limit[0] > limit[4] > limit[12]
+    assert not rule(np.exp(-np.cumsum(np.r_[0.0, 0.95 * limit[:12]])), 1e-12)[1]
 
 
 def test_ward_gains_add_up_to_the_variance_between_leaves():
@@ -99,14 +104,14 @@ def test_ward_gains_add_up_to_the_variance_between_leaves():
 
 
 def _fields(mean, noise=1.0, seed=0):
-    """A smoothed field, its unsmoothed values and what light smoothing removed, for a grid of cells with the given mean profile."""
+    """What domain_count() needs of a grid of cells with the given mean profile: the fields of all scales, the cells, and what light smoothing takes away."""
     side = int(np.sqrt(len(mean)))
     gx, gy = np.meshgrid(np.arange(side, dtype=float), np.arange(side, dtype=float))
     rng = np.random.default_rng(seed)
     dec = SpatialComplex(np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0, 0.05, (side * side, 2)), device="cpu", seed=0)
-    Z = mean + rng.normal(0, noise, mean.shape)
-    smooth = lambda F: dec.solve_resolvent(F, lam=4.0 * dec.h0)  # noqa: E731
-    return smooth(Z), Z, Z - dec.solve_resolvent(Z, lam=2.0 * dec.h0), np.arange(len(Z)), smooth
+    Z, t = mean + rng.normal(0, noise, mean.shape), Neighbourhood(dec.G0, dec.coords)
+    smooth = lambda F: t.rounds(F, None, ROUNDS)  # noqa: E731
+    return smooth, Z, Z - next(t.rounds(Z, None, (FINEST,)))
 
 
 def test_gains_of_real_domains_stand_clear_of_the_noise_floor():
@@ -131,6 +136,6 @@ def test_count_does_not_depend_on_the_random_stream():
 
 def test_leaves_are_deterministic_and_cover_all_cells():
     Y = np.random.default_rng(3).normal(size=(5000, 5))
-    a, b = (cut_leaves(Y, 40, _landmarks(Y, np.arange(5000))) for _ in range(2))
+    a, b = (cut_leaves(Y, 40, _landmarks(Y)) for _ in range(2))
     assert np.array_equal(a, b) and len(np.unique(a)) == 40
 

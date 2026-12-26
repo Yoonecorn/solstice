@@ -51,7 +51,7 @@ def _not_noise(z2: np.ndarray) -> np.ndarray:
 
 
 def hot_programs(rows, B: np.ndarray, noise: np.ndarray, even: np.ndarray, rmm, known: np.ndarray, G0: sp.csr_matrix, coords: np.ndarray, s: np.ndarray,
-                 z: np.ndarray, strata: np.ndarray, order: np.ndarray):
+                 z: np.ndarray, strata: np.ndarray):
     """
     rows(ix): S, L of the cells ix, which are even[ix] * (S - L @ B) over the genes, all genes and all cells equally noisy; noise: variance of the genes over
     all cells, up to a factor; rmm: product of the transposed matrix of all cells with a block of columns; known: orthonormal programs (columns) that are
@@ -74,12 +74,10 @@ def hot_programs(rows, B: np.ndarray, noise: np.ndarray, even: np.ndarray, rmm, 
     W = _two_steps(G0)
     spread = np.asarray(W.multiply(W).sum(axis=1)).ravel()
     asked = np.asarray(W.max(axis=1).todense()).ravel() < 0.5
-    rank = np.empty(n, dtype=np.int64)
-    rank[order] = np.arange(n)
 
     def groups_of(most: int) -> list[np.ndarray]:
-        o, part, _ = compact_groups(coords, strata, order, most)
-        return [b[np.argsort(rank[b])] for b in np.split(o, 1 + np.flatnonzero((np.diff(part) != 0) | (np.diff(strata[o]) != 0)))]
+        o, part, _ = compact_groups(coords, strata, np.arange(n), most)
+        return [np.sort(b) for b in np.split(o, 1 + np.flatnonzero((np.diff(part) != 0) | (np.diff(strata[o]) != 0)))]
 
     blocks, quarters, quarter = groups_of(BLOCK), groups_of(BLOCK // 4), np.empty(n, dtype=np.int64)
     for i, q in enumerate(quarters):
@@ -116,10 +114,9 @@ def hot_programs(rows, B: np.ndarray, noise: np.ndarray, even: np.ndarray, rmm, 
     def around(b: np.ndarray) -> tuple[np.ndarray, sp.csr_matrix]:
         """The cells b and those that have a weight for them."""
         ix = np.unique(W[b].indices)
-        ix = ix[np.argsort(rank[ix])]
         return ix, W[b][:, ix].astype(np.float32)
 
-    some = np.array_split(order[np.linspace(0, n - 1, min(n, 2 * BLOCK)).astype(np.int64)], 2)
+    some = np.array_split(np.linspace(0, n - 1, min(n, 2 * BLOCK)).astype(np.int64), 2)
     res_energy = sum(share_out(lambda ix: float(np.sum(rest(ix) ** 2, dtype=np.float64)), some, crew))
     tot_energy = sum(map(len, some)) * float(noise.sum())
     if res_energy <= 1e-6 * max(tot_energy, 1e-300):
@@ -159,7 +156,7 @@ def hot_programs(rows, B: np.ndarray, noise: np.ndarray, even: np.ndarray, rmm, 
         T[b] = t
     level = _level(np.concatenate([c for _, c in seen]), len(quarters))
     info = dict(level=level, best=[], places=[], hot=int((T > level).sum()))
-    hot = order[T[order] > level]
+    hot = np.flatnonzero(T > level)
     hot = hot[np.argsort(-T[hot], kind="stable")][:512]
     if len(hot) == 0:
         return np.zeros((n, 0)), None, info
