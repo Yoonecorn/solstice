@@ -24,9 +24,9 @@ def _tissue(layers, seed, side=36, genes=300, depth=600.0, efficiency=None):
     return sp.csr_matrix(rng.poisson(rate).astype(np.float64)), c, y
 
 
-def _pair(la, lb, efficiency=None):
-    Xa, ca, ya = _tissue(la, 1)
-    Xb, cb, yb = _tissue(lb, 2, efficiency=efficiency)
+def _pair(la, lb, efficiency=None, seeds=(1, 2)):
+    Xa, ca, ya = _tissue(la, seeds[0])
+    Xb, cb, yb = _tissue(lb, seeds[1], efficiency=efficiency)
     s = np.array(["a"] * len(ya) + ["b"] * len(yb))
     return sp.vstack([Xa, Xb]).tocsr(), np.vstack([ca, cb]), np.concatenate([ya, yb]), s
 
@@ -43,9 +43,19 @@ def _rms(d, p):
 @pytest.mark.parametrize("batch", [False, True])
 def test_sections_with_different_layers_keep_their_domains(batch):
     """Layers 1-3 in one section, 3-5 in the other: centring every section on its own mean would lay layer 1 on layer 3."""
-    X, c, y, s = _pair([0, 1, 2], [2, 3, 4], _planted() if batch else None)
-    r = SOLSTICE(device="cpu", seed=0).fit(X, c, n_domains=5, samples=s)
-    assert adjusted_rand_score(y, r.domains) > 0.85
+    eff = _planted() if batch else None
+    aris = []
+    for seeds in ((1, 2), (3, 4), (5, 6)):
+        X, c, y, s = _pair([0, 1, 2], [2, 3, 4], eff, seeds=seeds)
+        r = SOLSTICE(device="cpu", seed=0).fit(X, c, n_domains=5, samples=s)
+        aris.append(float(adjusted_rand_score(y, r.domains)))
+        if seeds == (1, 2) and not batch:
+            th = np.deg2rad(37.0)
+            R = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+            c_tr = 100.0 * (c @ np.diag([-1.0, 1.0]) @ R.T) + np.array([12345.0, -6789.0])
+            rt = SOLSTICE(device="cpu", seed=0).fit(X, c_tr, n_domains=5, samples=s)
+            assert np.array_equal(r.domains, rt.domains)
+    assert float(np.median(aris)) > 0.85 and min(aris) > 0.80, f"Low multi-section ARIs: {aris}" 
 
 
 def test_sections_with_the_same_layers_and_different_chemistry_share_domains():

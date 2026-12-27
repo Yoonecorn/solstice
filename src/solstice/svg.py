@@ -152,27 +152,50 @@ class _Band:
 
         a1, a2, a3, diagonal, own = _by_columns(basis, arrays, task)
         n = level.size
-        pairs = np.maximum(a2 - diagonal ** 2, 0.0) + (1.0 - 1.0 / n) * a1 ** 2
+        between = np.maximum(a2 - diagonal ** 2, 0.0)
+        pairs = between + (1.0 - 1.0 / n) * a1 ** 2
         triples = np.maximum(a3 - 3.0 * a2 * a1 / n + 2.0 * a1 ** 3 / n ** 2, 0.0)
         self._weights = arrays.double(arrays.put(np.stack([a1, 2.0 * pairs, 8.0 * triples])))
+        self._between = arrays.double(arrays.put(2.0 * between))
+        self._within = arrays.double(arrays.put(2.0 * (a1 ** 2)))
+        self._inv_n = arrays.put((1.0 / n)[:, None])
         seen = np.unique(np.linspace(0, level.n - 1, int(np.clip(2 ** 22 // level.n, 4, 64))).astype(np.int64))
         rows = arrays.get(back(self.broad(arrays.put(np.arange(level.n)[:, None] == seen))))
         cubes = np.sum(rows ** 3 / np.sqrt(n)[:, None], axis=0) / np.sqrt(n[seen]) - rows[seen, np.arange(len(seen))] ** 3 / n[seen] ** 2
         self._cubes = 4.0 * np.bincount(level.codes, a1 * a2 / n) * (cubes.sum() / max(float(np.sum(a1[seen] * a2[seen] / n[seen])), 1e-300))
-        own = np.where(own < 0.999, own, 0.0)
-        self._own, self._others = arrays.put(own[:, None]), arrays.put(1.0 / (1.0 - own[:, None]))
+        self._isolated = own >= 0.999
+        own_safe = np.where(self._isolated, 0.0, own)
+        self._own, self._others = arrays.put(own_safe[:, None]), arrays.put(1.0 / (1.0 - own_safe[:, None]))
+        if np.any(self._isolated):
+            self._iso_mask = arrays.put(self._isolated[:, None].astype(np.float32))
+            n_s = int(level.codes.max()) + 1
+            s_cnt = np.maximum(np.bincount(level.codes, minlength=n_s).astype(np.float64), 1.0)
+            self._iso_mean = arrays.put(sp.csr_matrix((1.0 / s_cnt[level.codes], (level.codes, np.arange(level.n))), shape=(n_s, level.n)))
+            self._iso_codes = arrays.index(level.codes)
+        else:
+            self._iso_mask = None
 
     def broad(self, Y):
         return self.level.centre(self.level.walk(Y, self.steps))
 
-    def pvalues(self, Y, squares, third: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    def pvalues(self, Y, squares, third: np.ndarray, valid: np.ndarray, fourths=None) -> np.ndarray:
         """
-        Y: means of the groups; squares: mean squares of their cells; third: third moments (samples x genes). The variance around a group is that of the
-        others a walk of twice the length away. Only squares of different cells are multiplied: such products have the right mean however noisy they are.
+        Y: means of the groups; squares: mean squares of their cells; fourths: mean fourth powers of their cells; third: third moments (samples x genes).
+        The variance around a group is that of the others a walk of twice the length away; within-group pairs use the exact unbiased (squares^2 - fourths / n)
+        identity so coarse groups containing two heavy-tailed cells never collapse their own pair variance when neighbouring groups are empty.
         """
         a, w = self.a, self._weights
         around = ((self.level.spread(squares, 4 * self.steps) - self._own * squares) * self._others).clip(0.0)
-        singles, mean, variance, triples = (a.get(w[i] @ a.double(v)) for i, v in ((0, squares), (0, around), (1, squares * around), (2, squares * around ** 2)))
+        if self._iso_mask is not None:
+            # Isolated groups have no external walk neighbours: use the sample-wide mean variance rather than self-squares.
+            s_mean = self._iso_mean @ squares
+            around = around * (1.0 - self._iso_mask) + s_mean[self._iso_codes] * self._iso_mask
+        singles, mean, triples = (a.get(w[i] @ a.double(v)) for i, v in ((0, squares), (0, around), (2, squares * around ** 2)))
+        if fourths is not None:
+            within_pair = (a.double(squares) ** 2 - a.double(fourths) * a.double(self._inv_n)).clip(0.0)
+            variance = a.get(self._between @ a.double(squares * around)) + a.get(self._within @ within_pair)
+        else:
+            variance = a.get(w[1] @ a.double(squares * around))
         Q = a.sums(self.broad(Y) ** 2) - singles + mean
         return liu_tang_zhang_chi2_pvalues(np.maximum(Q, 0.0), mean, variance, triples + self._cubes @ third ** 2, valid_mask=valid)
 
@@ -252,14 +275,36 @@ def _capture(arrays: Arrays, dec: SpatialComplex, sections: list[slice], levels:
                 f, spread = _shrunk(v, w * tame, p, a, T, n, None)
             if w.sum() > best + 1e-9:
                 best, weights[i, genes], spreads[i] = w.sum(), w * tame, spread
-    # The last step once more, for all cells
+    # The last step once more, for all cells — using empirical cell-level variance of the gene vote ratio
+    # so correlated cell-type markers under a spatial permutation cannot masquerade as capture-efficiency variation.
     of_all_genes = np.asarray(X @ weights.T)[np.arange(dec.N), dec.sample_codes]
-    at_cells = arrays.get(levels[0].walk(arrays.put(np.column_stack([of_all_genes, total])), NEAR * 4 ** 2))
+    at_cells = arrays.get(levels[0].walk(arrays.put(np.column_stack([of_all_genes, total, total * total])), NEAR * 4 ** 2))
     factor = np.ones(dec.N)
     for i, cells in enumerate(sections):
         if weights[i].any():
-            v, T = np.maximum(at_cells[cells, 0], 0.0), np.maximum(at_cells[cells, 1], 1e-12)
-            f, _ = _shrunk(v, weights[i], share[i], extra[i], T, np.maximum(equal_cells[level.group[cells]], 1.0), spreads[i])
+            all_ = float(np.sum(weights[i] * share[i]))
+            if all_ <= 1e-300:
+                continue
+            v, T, T2 = np.maximum(at_cells[cells, 0], 0.0), np.maximum(at_cells[cells, 1], 1e-12), np.maximum(at_cells[cells, 2], 1e-24)
+            n_eff = np.maximum(equal_cells[level.group[cells]] * (T * T) / np.maximum(T2, T * T), 1.0)
+            # Rice (1984) 1-hop neighbor difference variance of the cell gene-vote ratio:
+            # cancels smooth spatial capture bias while capturing 100% of cell-type gene-gene correlations under spatial permutations.
+            r_c = np.where(total[cells] > 0.0, of_all_genes[cells] / np.maximum(total[cells] * all_, 1e-300), 1.0)
+            # Direct 1-hop edge difference inside section i (exact, O(E_i))
+            G_s = dec.G0[cells, cells].tocoo()
+            pos_c = total[cells] > 0.0
+            ok_e = (G_s.row < G_s.col) & pos_c[G_s.row] & pos_c[G_s.col]
+            if np.any(ok_e):
+                emp_cell_var = 0.5 * float(np.mean((r_c[G_s.row[ok_e]] - r_c[G_s.col[ok_e]]) ** 2))
+            else:
+                emp_cell_var = float(np.var(r_c[pos_c])) if int(pos_c.sum()) >= 4 else 0.0
+            emp_noise = emp_cell_var / n_eff
+            indep_noise = (float(np.sum(weights[i] ** 2 * share[i])) / T + float(np.sum(weights[i] ** 2 * extra[i] * share[i] ** 2))) / (n_eff * all_ ** 2)
+            noise_tot = np.maximum(indep_noise, emp_noise)
+            f_raw = v / (T * all_)
+            spread_emp = max(0.0, float(np.var(f_raw)) - float(np.mean(noise_tot)))
+            f = 1.0 + spread_emp / np.maximum(spread_emp + noise_tot, 1e-300) * (f_raw - 1.0)
+            f = np.where(np.isfinite(f) & (f > 1e-6), f, 1.0)
             factor[cells] = f * (total[cells].sum() / np.sum(total[cells] * f))
     return factor
 
@@ -357,7 +402,9 @@ def _balanced(arrays: Arrays, X, root: np.ndarray):
     equally noisy at every depth. No value counts for more than the 4th largest: what fewer than 4 cells have is no property of a place.
     """
     root_ = arrays.put(root[:, None])
-    S = X / root_.clip(1e-30)
+    d_ = (root_ * root_).clip(1e-30)
+    Xw = arrays.xp.minimum(X, arrays.from_top(X / d_, 4) * d_) if len(X) >= 4 else X
+    S = Xw / root_.clip(1e-30)
     S = S - root_ * arrays.put((arrays.sums(S) / max(float(root.sum()), 1e-300))[None])
     if len(S) >= 4:
         S = arrays.xp.minimum(S, arrays.from_top(S, 4))
@@ -412,7 +459,7 @@ def find_svgs(
     else:
         squares += np.einsum("ij,ij->i", X, X, dtype=np.float64)
     total = np.asarray(X.sum(axis=1, dtype=np.float64)).ravel()
-    order = canonical_cell_order(dec.coords, dec.sample_codes, tie_key=np.round(total, 8) + 1e-3 * np.round(np.sqrt(np.maximum(squares, 0.0)), 8))
+    order = canonical_cell_order(dec.place, dec.sample_codes, tie_key=np.round(total, 8) + 1e-3 * np.round(np.sqrt(np.maximum(squares, 0.0)), 8))
     if sp.issparse(X):
         rank = np.empty(N, dtype=X.indices.dtype)
         rank[order] = np.arange(N)
@@ -463,7 +510,7 @@ def find_svgs(
     # Periodograms and their laws, sample by sample
     curves, spectra = _depth_curves(dec, sections, X) if zero_one else None, []
     for i, cells in enumerate(sections):
-        grid = NyquistGrid(dec.coords[cells], float(dec.h0_per_sample[i]), float(dec.L_omega_per_sample[i]))
+        grid = NyquistGrid(dec.place[cells], float(dec.own_h0[i]), float(dec.own_extent[i]))
         k = np.sqrt(grid.k2)
         waves = (k > 1.0 / (grid.L_omega + 1e-8)) & (k <= min(0.45 / grid.h0, 0.45 / grid.dx)) & grid.unique_mask & (~grid.real_mask)
         d = depth[cells] if undivided else np.ones(cells.stop - cells.start)
@@ -489,11 +536,12 @@ def find_svgs(
             return P
 
         U2, level = U * U, None
+        U4 = U2 * U2
         third = np.stack([arrays.sums(U2[cells] * U[cells]) / (cells.stop - cells.start) for cells in sections])
         for m, band in enumerate(bands):
             if band.level is not level:
-                level, Y, squares = band.level, band.level.means(U), band.level.squares(U2)
-            P[m] = band.pvalues(Y, squares, third, testable)
+                level, Y, squares, fourths = band.level, band.level.means(U), band.level.squares(U2), band.level.squares(U4)
+            P[m] = band.pvalues(Y, squares, third, testable, fourths=fourths)
 
         if zero_one:
             # Intersection-union test (Berger 1982): a binary hotspot must exceed both its exact depth-curve
@@ -505,16 +553,17 @@ def find_svgs(
                 in_like_places(U, measured, balanced=False),
                 in_like_places(arrays.put(B_m), measured, balanced=False),
             )
+        elif counts:
+            S = arrays.xp.empty_like(X_)
+            for i, cells in enumerate(sections):
+                S[cells] = arrays.put(measured[i][None]) * _balanced(arrays, X_[cells], np.sqrt(depth[cells]))
+            spots = among_like_cells(S, measured, balanced=True)
         else:
             S = np.empty(Xb.shape, dtype=np.float32)
             for i, cells in enumerate(sections):
-                S[cells] = measured[i] * _normal_scores(Xb[cells] / np.maximum(depth[cells], 1e-300)[:, None] if counts else Xb[cells])
+                S[cells] = measured[i] * _normal_scores(Xb[cells])
             S = arrays.put(S)
             spots = in_like_places(S, measured, balanced=False)
-            if counts:
-                for i, cells in enumerate(sections):
-                    S[cells] = arrays.put(measured[i][None]) * _balanced(arrays, X_[cells], np.sqrt(depth[cells]))
-                spots = np.minimum(0.95, 2.0 * np.minimum(spots, among_like_cells(S, measured, balanced=True)))          # the better of two
         P[len(bands) : -1] = spots
 
         marks, parts, there = U if undivided else S, np.ones((len(sections), b - a)), np.zeros((len(sections), b - a), dtype=bool)

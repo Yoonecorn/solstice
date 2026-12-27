@@ -73,7 +73,7 @@ class Level:
         """piece: pieces of tissue; within: larger groups that are to be divided."""
         n = dec.N
         if cells > 1:
-            o, part, _ = compact_groups(dec.coords, within, np.arange(n), cells)
+            o, part, _ = compact_groups(dec.place, within, np.arange(n), cells)
             self.group = np.empty(n, dtype=np.int64)
             self.group[o] = np.cumsum(np.r_[0, (np.diff(within[o]) != 0) | (np.diff(part) != 0)])
         else:
@@ -82,7 +82,7 @@ class Level:
         self.n, first = len(self.size), np.unique(self.group, return_index=True)[1]
         P = sp.csr_matrix((np.ones(n), (self.group, np.arange(n))), shape=(self.n, n))
         self._sums = arrays.put(P) if cells > 1 else None
-        self.coords, self.codes = (P @ dec.coords) / self.size[:, None], dec.sample_codes[first]
+        self.coords, self.codes = (P @ dec.place) / self.size[:, None], dec.sample_codes[first]
         u, v = (self.group[dec.edges[:, i]] for i in (0, 1))
         A = sp.csr_matrix((np.ones(2 * len(u)), (np.r_[u, v], np.r_[v, u])), shape=(self.n, self.n)) + sp.identity(self.n, format="csr")
         A.data[:] = 1.0

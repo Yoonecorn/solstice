@@ -295,3 +295,42 @@ def test_binary_01_multisample_unmeasured_section_masked():
     assert np.all(np.isfinite(tbl["p_val"])) and np.all(np.isfinite(tbl["q_val"]))
     assert int((tbl["q_val"] < 0.05).sum()) == 0
 
+
+def test_svg_depth_patch_peak_poisson_zero_fp():
+    """A 50x localized depth patch under pure Poisson counts must yield 0 false SVGs (previously leaked hundreds via normal_scores rank branch)."""
+    from solstice import SOLSTICE
+    rng = np.random.default_rng(7001)
+    gx, gy = np.meshgrid(np.arange(35.0), np.arange(35.0))
+    c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (1225, 2))
+    rad = np.hypot((c[:, 0] - 19.0) / 35.0, (c[:, 1] - 16.0) / 35.0)
+    dep = np.where(rad < 0.08, 50.0, 1.0) * rng.lognormal(0.0, 0.25, len(c)) * 120.0
+    p = np.exp(rng.uniform(np.log(2.0 / len(c)), np.log(0.4), 1500))
+    p /= p.sum()
+    X = sp.csr_matrix(rng.poisson(np.outer(dep, p)).astype(np.float32))
+    sv = SOLSTICE(device="cpu", seed=0).find_svgs(X, coords=c)
+    assert int((sv.qvals < 0.05).sum()) == 0
+
+
+def test_svg_fragmented_islands_isolated_group_zero_fp():
+    """Fragmented tiny disconnected islands under exact spatial permutation must keep isolated-group variance clean and yield 0 false SVGs."""
+    from solstice import SOLSTICE
+    rng = np.random.default_rng(4120)
+    n, g = 1600, 1200
+    same = rng.integers(0, 200, n)
+    c = np.stack(np.divmod(same, 20), axis=1) * 8.0 + rng.uniform(-1.0, 1.0, (n, 2))
+    p = np.exp(rng.uniform(np.log(2.0 / n), np.log(0.4), g))
+    types = rng.integers(0, 16, n)
+    depth = rng.lognormal(0.0, 1.5, n)
+    mean = np.outer(depth, p) * np.where(types[:, None] == (np.arange(g) % 16), 12.0, 0.1)
+    X = sp.csr_matrix(rng.poisson(mean).astype(np.float32))
+    sv = SOLSTICE(device="cpu", seed=0).find_svgs(X, coords=c[rng.permutation(n)])
+    assert int((sv.qvals < 0.05).sum()) == 0
+
+
+def test_svg_outlier_contaminated_islets_rate_winsorized_power():
+    """Rate-winsorized _balanced recovers >= 15/20 focal islets even when every gene carries 2 wild +60 outlier cells, with 0 null FPs."""
+    from solstice import SOLSTICE
+    X, c = _islets(0, wild=2)
+    sv = SOLSTICE(device="cpu", seed=0).find_svgs(X, coords=c)
+    assert int((sv.qvals[:20] < 0.05).sum()) >= 15
+    assert int((sv.qvals[20:] < 0.05).sum()) == 0

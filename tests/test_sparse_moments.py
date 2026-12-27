@@ -56,8 +56,7 @@ def test_sparse_fill_tiled(monkeypatch):
     starts = []
 
     def bounded(left, right):
-        if sp.issparse(right) and right.shape == A.shape and left.shape[1] == d.N:
-            # Exclude only the full diagonal scaling, not low-degree edge tiles.
+        if sp.issparse(right) and right.shape[1] == A.shape[1] and right.shape[0] <= d.N and left.shape[1] == right.shape[0]:
             if left.shape[0] < d.N or np.max(np.diff(left.indptr), initial=0) > 1:
                 starts.append(left.shape[0])
                 assert left.shape[0] <= 5, 'one-hop sparse product spans all rows'

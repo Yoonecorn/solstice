@@ -27,6 +27,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.stats import chi2
 
 from .consensus import FINER, FINEST, ROUNDS, _softmax
+from .registration import settle
 from .solver import again, blocks_of, share_out
 
 MAPS = len(ROUNDS) * len(FINER)
@@ -744,14 +745,14 @@ class FineStep:
         self._at = Z, Z_free, s, t, z, A
         return self
 
-    def finish(self) -> np.ndarray:
+    def finish(self, coords) -> np.ndarray:
         """Settles the borders and returns the domains."""
         Z, Z_free, s, t, z, A = self._at
         del self._at
         z = self._borders(Z, Z_free, s, t, z, A)
         c = _Cells(Z, s, z, A.shape[1], t)
         self.last = c.T, c.m, c.P
-        return z
+        return settle(coords, t.W, c)
 
     def directions(self) -> np.ndarray:
         """Directions in which the domains differ (columns); the noise inside the domains is of size one in each."""
@@ -868,12 +869,12 @@ class FineStep:
         c2 = c.with_domain(Z, t, ix[(g >= g_min)[lab]])
         return "small", (c.T, c.m, c.P), m, g_min, gone, (c2.T, c2.m, c2.P)
 
-    def apply(self, Z, s, W, z, A) -> np.ndarray:
+    def apply(self, Z, s, W, z, A, coords) -> np.ndarray:
         """The same steps, with the profiles and levels found by fit()."""
         t = _Contacts(W, self.pull) if self.steps else None
         for step in self.steps:
             z, A = _apply(step, Z, s, t, z, A)
-        return z
+        return settle(coords, W, _Cells(Z, s, z, len(self.last[1]), None, *self.last))
 
     def nearest(self, Z, s, first: bool = False) -> np.ndarray:
         """Domain of single cells without a tissue around them; first: among the domains that fit() started from."""

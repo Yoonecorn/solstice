@@ -28,26 +28,57 @@ def canonical_cell_order(
     return np.lexsort(tuple(keys)).astype(np.int64)
 
 
-def in_one_order(X: np.ndarray | sp.spmatrix, cells: np.ndarray | None, genes: np.ndarray | None = None) -> tuple[np.ndarray | sp.csr_matrix, np.ndarray]:
+def in_one_order(
+    X: np.ndarray | sp.spmatrix,
+    cells: np.ndarray | None,
+    genes: np.ndarray | None = None,
+    dtype=None,
+) -> tuple[np.ndarray | sp.csr_matrix, np.ndarray]:
     """
     The matrix with its rows in the order `cells` (None: as they are) and its columns in the order `genes`, and this order. If none is given, genes are sorted by
     their sums over the cells, plain and with weights of chance. These sums run over the cells as they are sorted now: whatever order rows and columns have
     in the input, the result is the same to the last bit.
     """
     n, X = X.shape[0], X.tocsr() if sp.issparse(X) else np.asarray(X)
-    cells = np.arange(n) if cells is None else cells
+    cells = np.arange(n) if cells is None else np.asarray(cells, dtype=np.int64)
     if genes is None:
         W = np.column_stack([np.ones(n), np.random.default_rng([9, 717]).random(n)])
         plain, chance = sum(share_out(lambda b: np.asarray(X[cells[b]].T @ W[b], dtype=np.float64), blocks_of(n))).T
         genes = np.lexsort((chance, plain))
     if not sp.issparse(X):
-        return X[np.ix_(cells, genes)], genes
+        out_arr = X[np.ix_(cells, genes)]
+        return (out_arr.astype(dtype, copy=False) if dtype is not None else out_arr), genes
     place = np.empty(len(genes), dtype=X.indices.dtype)
-    place[genes] = np.arange(len(genes))
+    place[genes] = np.arange(len(genes), dtype=X.indices.dtype)
+    out_dtype = X.dtype if dtype is None else np.dtype(dtype)
+    # Single-buffer pre-allocated CSR reordering when X has unique entries per row (zero vstack duplicate copy!)
+    if X.has_canonical_format and len(cells) == n:
+        src_indptr = X.indptr
+        row_nnz = np.diff(src_indptr)[cells]
+        out_indptr = np.empty(n + 1, dtype=np.int64 if int(row_nnz.sum()) >= 2**31 else np.int32)
+        out_indptr[0] = 0
+        np.cumsum(row_nnz, out=out_indptr[1:])
+        tot_nnz = int(out_indptr[-1])
+        out_indices = np.empty(tot_nnz, dtype=X.indices.dtype)
+        out_data = np.empty(tot_nnz, dtype=out_dtype)
+        # Fill in bounded row chunks to avoid any large intermediate copy
+        chunk = max(1, min(4096, 2_000_000 // max(int(tot_nnz // max(n, 1)), 1)))
+        for lo in range(0, n, chunk):
+            hi = min(n, lo + chunk)
+            P = X[cells[lo:hi]]
+            P = sp.csr_matrix((P.data, place[P.indices], P.indptr), shape=P.shape)
+            P.sort_indices()
+            s0, s1 = int(out_indptr[lo]), int(out_indptr[hi])
+            out_indices[s0:s1] = P.indices
+            out_data[s0:s1] = P.data
+        out = sp.csr_matrix((out_data, out_indices, out_indptr), shape=X.shape)
+        out.has_sorted_indices = True
+        out.has_canonical_format = True
+        return out, genes
 
     def part(b: slice) -> sp.csr_matrix:
         P = X[cells[b]]
-        P = sp.csr_matrix((P.data, place[P.indices], P.indptr), shape=P.shape)
+        P = sp.csr_matrix((P.data.astype(out_dtype, copy=False), place[P.indices], P.indptr), shape=P.shape)
         P.sum_duplicates()
         return P
 

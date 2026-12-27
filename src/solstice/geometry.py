@@ -516,6 +516,40 @@ def _build_single_sample_geometry(raw_c: np.ndarray, device: str, operator: str,
     return edges, elen, star0, star1, measure, boundary, h0, L_omega, lams, op_mode
 
 
+def _own_frame(x: np.ndarray, section: np.ndarray) -> tuple[np.ndarray, float]:
+    """
+    The cells in a frame of the tissue's own, and its unit of length. However a section lay under the microscope, turned, as its mirror image or measured in other units, the same
+    numbers come out: its longest direction is the first axis, every axis points to the side on which cells lie farther out, the unit is about the distance between cells, and places
+    are rounded to a millionth of that. Directions that cannot be told apart, as those of a perfect square, stay as they are; in a stack of sections z stays z.
+    """
+    own, units = np.empty_like(x), []
+    for s in range(int(section.max()) + 1):
+        here = np.flatnonzero(section == s)
+        here = here[canonical_cell_order(x[here])]                                          # sums run over the cells as they are sorted: whatever order they come in, not a bit changes
+        c = x[here] - x[here].mean(axis=0)
+        d = 2 if x.shape[1] == 3 and len(np.unique(x[here, 2])) <= len(c) // 4 else x.shape[1]
+        size, V = np.linalg.eigh(c[:, :d].T @ c[:, :d])
+        if np.all(np.diff(size) > 1e-7 * size[-1]):
+            c[:, :d] = c[:, :d] @ (V * np.sign(V[np.abs(V).argmax(axis=0), np.arange(d)]))[:, ::-1]
+        r2 = np.sum(c[:, :d] ** 2, axis=1)
+        for k in range(c.shape[1]):
+            col = c[:, k]
+            scale3 = np.sum(np.abs(col) ** 3)
+            for mom, ref in (
+                (np.sum(col ** 3), scale3),
+                (np.sum(col * r2), np.sum(np.abs(col) * r2)),
+                (np.sum(col ** 5), np.sum(np.abs(col) ** 5)),
+            ):
+                if abs(mom) > 1e-7 * ref:
+                    if mom < 0.0:
+                        c[:, k] = -col
+                    break
+        own[here] = c
+        units.append(_site_scales(c[:, :d])[0])
+    unit = max(float(np.median(units)), 1e-300)
+    return np.rint(own / unit * 2.0**20) / 2.0**20, unit
+
+
 class SpatialComplex:
     """Unified native 2D, 3D, serial-section 3D, and multi-sample DEC spatial operator with AMG-PCG."""
 
@@ -574,14 +608,12 @@ class SpatialComplex:
             self.sample_codes = np.zeros(self.N, dtype=np.int64)
 
         self.sample_indices: list[np.ndarray] = [np.where(self.sample_codes == s)[0] for s in range(self.n_samples)]
+        self.place, self.unit = _own_frame(self.coords, self.sample_codes)                  # all that follows is built there; lengths are told in the units of coords
 
         if self.n_samples == 1:
-            edges, elen, star0, star1, measure, boundary, h0, L_omega, lams, op_mode = _build_single_sample_geometry(
-                self.coords, self.device, operator, seed
+            edges, elen, star0, star1, measure, boundary, h0, L_omega, _, op_mode = _build_single_sample_geometry(
+                self.place, self.device, operator, seed
             )
-            self.h0 = h0
-            self.L_omega = L_omega
-            self.lams = lams
             self.operator_mode = op_mode
             self.h0_per_sample = np.array([h0], dtype=np.float64)
             self.L_omega_per_sample = np.array([L_omega], dtype=np.float64)
@@ -596,7 +628,7 @@ class SpatialComplex:
                 if len(idx_s) < min_pts:
                     raise ValueError(f"Sample {self.sample_names[s_i]!r} has {len(idx_s)} cells (< {min_pts}).")
                 e_s, el_s, s0_s, s1_s, m_s, b_s, h0_s, L_s, _, op_s = _build_single_sample_geometry(
-                    self.coords[idx_s], self.device, operator, seed + s_i
+                    self.place[idx_s], self.device, operator, seed + s_i
                 )
                 all_u.append(idx_s[e_s[:, 0]])
                 all_v.append(idx_s[e_s[:, 1]])
@@ -613,20 +645,23 @@ class SpatialComplex:
             star1 = np.concatenate(all_s1) if all_s1 else np.zeros(0, dtype=np.float64)
             self.h0_per_sample = np.array(h0_list, dtype=np.float64)
             self.L_omega_per_sample = np.array(L_list, dtype=np.float64)
-            self.h0 = float(np.median(self.h0_per_sample))
-            self.L_omega = float(np.max(self.L_omega_per_sample))
-            max_m = max(2, int(np.floor(np.log2(max(self.L_omega / (4.0 * self.h0), 2.0)))))
-            self.lams = np.array([self.h0 * (2.0 ** m) for m in range(max_m + 1)], dtype=np.float64)
             self.operator_mode = modes[0] if len(set(modes)) == 1 else f"multi_sample_{self.ndim}d"
 
+        self.own_h0, self.own_extent, unit, d = self.h0_per_sample, self.L_omega_per_sample, self.unit, self.ndim      # in units of the tissue's own frame, like place
+        # In the units of the input
+        self.h0_per_sample = np.array([_site_scales(self.coords[idx_s])[0] for idx_s in self.sample_indices], dtype=np.float64)
+        self.L_omega_per_sample = self.own_extent * unit
+        self.h0, self.L_omega = float(np.median(self.h0_per_sample)), float(np.max(self.L_omega_per_sample))
+        scales = max(2, int(np.floor(np.log2(max(float(np.max(self.own_extent)) / (4.0 * float(np.median(self.own_h0))), 2.0))))) + 1
+        self.lams = self.h0 * np.exp2(np.arange(scales, dtype=np.float64))
         self.edges = edges
-        self.elen = elen
+        self.elen = elen * unit
         self.E = len(edges)
-        self.star0 = star0
-        self.star1 = star1
-        self.M_diag = star0
-        self.area = measure
-        self.perim = boundary
+        self.star0 = star0 * unit**d
+        self.star1 = star1 * unit ** (d - 2)
+        self.M_diag = self.star0
+        self.area = measure * unit**d
+        self.perim = boundary * unit ** (d - 1)
 
         self.K = self.build_stiffness(self.star1)
         u, v = self.edges[:, 0], self.edges[:, 1]
@@ -640,15 +675,19 @@ class SpatialComplex:
         self.G0 = (sp.diags(inv_rs) @ W).tocsr()
 
         self._direct_small = self.N <= (10_000 if self.ndim == 2 else 3_000)
-        self.smoother = Smoother(
-            self.M_diag, self.K, canonical_cell_order(self.coords, self.sample_codes), self.h0, gpu=self.device == "cuda", direct=self._direct_small,
-        )
+        self.weight = star0                                                                 # the mass of the cells in units of the own frame, in which fields are smoothed
+        self.smoother = self._smoother(canonical_cell_order(self.place, self.sample_codes))
+
+    def _smoother(self, order: np.ndarray) -> Smoother:
+        K = self.K if self.ndim == 2 else self.K / self.unit ** (self.ndim - 2)
+        return Smoother(self.weight, K, order, float(np.median(self.own_h0)), gpu=self.device == "cuda", direct=self._direct_small)
 
     def taken_in(self, order: np.ndarray) -> "SpatialComplex":
         """The same tissue with its cells in another order."""
         new, rank = copy.copy(self), np.empty(self.N, dtype=np.int64)
         rank[order] = np.arange(self.N)
-        new.coords, new.sample_codes, new.star0, new.M_diag = self.coords[order], self.sample_codes[order], self.star0[order], self.M_diag[order]
+        for name in ("coords", "place", "sample_codes", "star0", "M_diag", "weight"):
+            setattr(new, name, getattr(self, name)[order])
         new.sample_indices = [np.flatnonzero(new.sample_codes == s) for s in range(self.n_samples)]
         ends = np.sort(rank[self.edges], axis=1)
         o = np.lexsort((ends[:, 1], ends[:, 0]))
@@ -666,7 +705,7 @@ class SpatialComplex:
         new.G0 = (sp.diags(inv_rs) @ W).tocsr()
         new.K.sort_indices()
         new.G0.sort_indices()
-        new.smoother = Smoother(new.M_diag, new.K, np.arange(self.N), self.h0, gpu=self.device == "cuda", direct=self._direct_small)
+        new.smoother = new._smoother(np.arange(self.N))
         return new
 
     def build_stiffness(self, w_e: np.ndarray) -> sp.csr_matrix:
@@ -686,11 +725,11 @@ class SpatialComplex:
 
     def solve_resolvent(self, F: np.ndarray, lam: float, w_override: np.ndarray | None = None, tol: float = 1e-4) -> np.ndarray:
         """(M + lam^2 K)^-1 M F for the columns of F; w_override: other weights of the edges."""
-        return self.smoother(F, float(lam), None if w_override is None else self.build_stiffness(w_override), tol)
+        return self.smoother(F, float(lam) / self.unit, None if w_override is None else self.build_stiffness(w_override) / self.unit ** (self.ndim - 2), tol)
 
     def solve_resolvent_cuda(self, F_t, lam: float, tol: float = 1e-4):
         """The same for a tensor on the graphics card, without a way through the host."""
-        return self.smoother.on_card(F_t, float(lam), tol=tol)
+        return self.smoother.on_card(F_t, float(lam) / self.unit, tol=tol)
 
 
 def _rfftn_unique_and_real_masks(shape: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
