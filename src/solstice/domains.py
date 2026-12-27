@@ -14,6 +14,7 @@ transform() takes the same steps with everything that fit() learned, so that the
 """
 from __future__ import annotations
 from dataclasses import dataclass
+from functools import lru_cache
 from types import SimpleNamespace
 import numpy as np
 import scipy.sparse as sp
@@ -40,15 +41,18 @@ from .fine import FineStep, agreement, contrasts, depth_law, depth_scales, local
 from .moments import Products
 from .resolution import domain_count
 from .scan import hot_programs
-from .solver import blocks_of, share_out
+from . import _cpu
+from .solver import blocks_of, share_out, team, workers
 
-try:
-    from numba import njit as _njit, prange as _prange
-except Exception:  # pragma: no cover
-    _njit = None
-    _prange = range
 
-if _njit is not None:
+@lru_cache(maxsize=1)
+def _binary_kernels():
+    """Load the optional compiler only for sparse incidence products."""
+    try:
+        from numba import njit as _njit, prange as _prange
+    except Exception:  # pragma: no cover
+        return None
+
     @_njit(parallel=True, cache=True)
     def _bin_matmat_csr_nb(
         indptr, indices, data,
@@ -224,6 +228,9 @@ if _njit is not None:
                 for c in range(k):
                     out[j, c] += partials[cid, j, c]
         return out
+
+    return _bin_matmat_csr_nb, _bin_rmatmat_csr_nb
+
 
 _ROW_CHUNK_ELEMS = 25_000_000
 _NULL_ALPHA = 0.01
@@ -485,9 +492,9 @@ class _BinaryCloglogMatrix:
         G_sp = len(keep_idx)
         N_out = len(row_idx) if row_idx is not None else self.shape[0]
         k = Vw.shape[1]
-        if _njit is not None and self.is_sp and G_sp > 0 and N_out > 0:
+        if self.is_sp and G_sp > 0 and N_out > 0 and (products := _binary_kernels()) is not None:
             rows_all = np.ascontiguousarray(row_idx, dtype=np.int64) if row_idx is not None else np.arange(N_out, dtype=np.int64)
-            return _bin_matmat_csr_nb(*self._nb_prep(), rows_all, keep_idx, np.ascontiguousarray(Vw, dtype=np.float64))
+            return products[0](*self._nb_prep(), rows_all, keep_idx, np.ascontiguousarray(Vw, dtype=np.float64))
         out = np.empty((N_out, k), dtype=np.float64)
         r_chunk = max(1, int(_ROW_CHUNK_ELEMS // max(G_sp, 1)))
         for i0 in range(0, N_out, r_chunk):
@@ -512,9 +519,9 @@ class _BinaryCloglogMatrix:
         G_sp = len(keep_idx)
         N_in = len(row_idx) if row_idx is not None else self.shape[0]
         k = U_mat.shape[1]
-        if _njit is not None and self.is_sp and G_sp > 0 and N_in > 0:
+        if self.is_sp and G_sp > 0 and N_in > 0 and (products := _binary_kernels()) is not None:
             rows_all = np.ascontiguousarray(row_idx, dtype=np.int64) if row_idx is not None else np.arange(N_in, dtype=np.int64)
-            return _bin_rmatmat_csr_nb(*self._nb_prep(), rows_all, keep_idx, np.ascontiguousarray(U_mat, dtype=np.float64))
+            return products[1](*self._nb_prep(), rows_all, keep_idx, np.ascontiguousarray(U_mat, dtype=np.float64))
         out = np.zeros((G_sp, k), dtype=np.float64)
         r_chunk = max(1, int(_ROW_CHUNK_ELEMS // max(G_sp, 1)))
         for i0 in range(0, N_in, r_chunk):
@@ -535,6 +542,24 @@ class _BinaryCloglogMatrix:
         return out
 
 
+def _csr_rows(A: sp.csr_matrix, b: slice) -> sp.csr_matrix:
+    """View a contiguous CSR panel without copying its values or indices."""
+    if not isinstance(b, slice) or b.start is None or b.stop is None or not 0 <= b.start < min(b.stop, A.shape[0]) or b.step not in (1, None):
+        return A[b]
+    stop = min(b.stop, A.shape[0])
+    if b.start == 0 and stop == A.shape[0]:
+        return A
+    lo, hi = A.indptr[b.start], A.indptr[stop]
+    return sp.csr_matrix((A.data[lo:hi], A.indices[lo:hi], A.indptr[b.start : stop + 1] - lo), shape=(stop - b.start, A.shape[1]))
+
+
+def _product(A: sp.csr_matrix, B: np.ndarray) -> np.ndarray:
+    """Independent output rows; keep the order of the nonzeros within each one."""
+    n = A.shape[0]
+    panels = blocks_of(n, max(1, min(65536, n * 2 ** 19 // max(A.nnz, 1))))
+    return (A @ B) if len(panels) == 1 else np.concatenate(share_out(lambda b: _csr_rows(A, b) @ B, panels))
+
+
 def _nb_log1p_expectation(
     L_vals: np.ndarray,
     p_g: np.ndarray,
@@ -542,6 +567,10 @@ def _nb_log1p_expectation(
     L_med: float,
 ) -> np.ndarray:
     """Exact analytic E[log1p(Y * L_med / L)] under Y ~ NB(mu=L*p_g, dispersion=alpha_g) (Poisson when alpha_g=0)."""
+    # Fit the recurrence and all of its intermediates in the cache of each worker.
+    panel = max(1, 2 ** 15 // max(len(L_vals), 1))
+    if len(p_g) > panel:
+        return np.hstack(share_out(lambda b: _nb_log1p_expectation(L_vals, p_g[b], alpha_g[b], L_med), blocks_of(len(p_g), panel)))
     L_col = np.maximum(np.asarray(L_vals, dtype=np.float64), 1.0)[:, None]
     scale_g = float(L_med) / L_col
     mu_mat = L_col * p_g[None, :]
@@ -628,12 +657,29 @@ class _NullCenteredLog1pMatrix(_BinaryCloglogMatrix):
         # so wide 1M x 5,000 or dense Visium inputs never hold two simultaneous full float64 CSR matrices.
         if own_csr and isinstance(X, sp.csr_matrix) and X.dtype == np.float64 and X.data.flags.writeable:
             X_csr = X
+            if not X_csr.has_canonical_format:
+                X_csr.sum_duplicates()
+        elif sp.issparse(X):
+            raw = X.tocsr()
+            if raw.has_canonical_format:
+                X_csr = sp.csr_matrix((raw.data.astype(np.float64), raw.indices, raw.indptr), shape=raw.shape)
+            else:
+                X_csr = raw.astype(np.float64, copy=True)
+                X_csr.sum_duplicates()
+            del raw
         else:
-            X_csr = X.tocsr().astype(np.float64, copy=True) if sp.issparse(X) else sp.csr_matrix(np.asarray(X, dtype=np.float64))
-        X_csr.sum_duplicates()
+            X_csr = sp.csr_matrix(np.asarray(X, dtype=np.float64))
         self.shape = X_csr.shape
         N, G = self.shape
 
+        # Sum genuine and near-integer counts in the reference reduction order.
+        # Reuse exactly these owned float64 values for the eventual log counts.
+        # Column queries are views of the same sorted rows, not a second matrix.
+        self._columns = None
+        self._column_view = N <= 5_000
+        if _cpu._csr32(X_csr):
+            X_csr.indices = np.frombuffer(X_csr.indices.tobytes(), dtype=np.int32)
+        self._ordered = _cpu.Bands(X_csr, team())
         L_raw = np.asarray(X_csr.sum(axis=1), dtype=np.float64).ravel()
         empty = L_raw <= 0.0
         L = np.maximum(L_raw, 1.0)
@@ -671,7 +717,10 @@ class _NullCenteredLog1pMatrix(_BinaryCloglogMatrix):
                     shape=(N, N),
                 )
                 inv_L = np.where(empty, 0.0, 1.0 / L)
-                obs_v = _local_rate_variation(X_csr, inv_L, W_sym) / float(len(eu_v))
+                obs_v = self._ordered.variation(inv_L, W_sym, team())
+                if obs_v is None:
+                    obs_v = _local_rate_variation(X_csr, inv_L, W_sym)
+                obs_v /= float(len(eu_v))
                 del W_sym
                 self.alpha_g = np.clip(
                     np.maximum(0.0, obs_v - self.p_g) / np.maximum(coef_a * (self.p_g ** 2), 1e-18),
@@ -683,15 +732,14 @@ class _NullCenteredLog1pMatrix(_BinaryCloglogMatrix):
         else:
             self.alpha_g = np.zeros(G, dtype=np.float64)
 
-        step = max(1, _ROW_CHUNK_ELEMS // max(G, 1))
+        step = max(1, min(_ROW_CHUNK_ELEMS, 2 ** 20) // max(G, 1))
         for lo in range(0, N, step):
             hi = min(N, lo + step)
             block = X_csr.data[X_csr.indptr[lo]:X_csr.indptr[hi]]
             block *= np.repeat(L_med / L[lo:hi], np.diff(X_csr.indptr[lo:hi + 1]))
             np.log1p(block, out=block)
         self.S_csr = self.X_csr = X_csr
-        self._S_csc_cache = None
-        self.X_csc = None
+
         self.is_sp = True
 
         if L_grid_fixed is not None and E_grid_fixed is not None:
@@ -778,18 +826,25 @@ class _NullCenteredLog1pMatrix(_BinaryCloglogMatrix):
 
     @property
     def S_csc(self):
-        if self._S_csc_cache is None and self.shape[0] <= 5_000:
-            self._S_csc_cache = self.S_csr.tocsc()
-        return self._S_csc_cache
+        if self._column_view and self._columns is None:
+            self._columns = self.S_csr.tocsc()
+        return self._columns
 
     @S_csc.setter
-    def S_csc(self, val):
-        self._S_csc_cache = val
+    def S_csc(self, Q):
+        self._columns = Q
+
+    X_csc = S_csc
 
     def counts(self, b: slice) -> sp.csr_matrix:
         """What was counted in the cells b."""
-        S = self.S_csr[b]
-        return sp.csr_matrix((np.expm1(S.data) * np.repeat(self.L[b] / self.L_med, np.diff(S.indptr)), S.indices, S.indptr), shape=S.shape)
+        S = _csr_rows(self.S_csr, b)
+        D = np.expm1(S.data)
+        length = max(1, 2**20 // self.shape[1])
+        for a in range(0, S.shape[0], length):
+            c = min(a + length, S.shape[0])
+            D[S.indptr[a]:S.indptr[c]] *= np.repeat(self.L[b][a:c] / self.L_med, np.diff(S.indptr[a:c+1]))
+        return sp.csr_matrix((D, S.indices, S.indptr), shape=S.shape)
 
     def _raw_block(self, r_arr, k_sl):
         return self.S_csr[r_arr][:, k_sl].toarray() - (self.W_int[r_arr] @ self.E_grid[:, k_sl])
@@ -798,14 +853,10 @@ class _NullCenteredLog1pMatrix(_BinaryCloglogMatrix):
         return Bb
 
     def dense_col_chunk(self, g0: int, g1: int, row_idx: np.ndarray | None = None) -> np.ndarray:
-        if row_idx is None:
-            col_blk = self._S_csc_cache[:, g0:g1] if self._S_csc_cache is not None else self.S_csr[:, g0:g1]
-            return col_blk.toarray() - (self.W_int @ self.E_grid[:, g0:g1])
-        if g1 - g0 == self.shape[1]:
-            rows = self.S_csr[row_idx]
-        else:
-            rows = self._S_csc_cache[row_idx, g0:g1] if self._S_csc_cache is not None else self.S_csr[row_idx][:, g0:g1]
-        return rows.toarray() - (self.W_int[row_idx] @ self.E_grid[:, g0:g1])
+        W = self.W_int if row_idx is None else self.W_int[row_idx]
+        if (self._column_view or self._columns is not None) and (row_idx is None or g1 - g0 != self.shape[1]):
+            return np.asfortranarray(self._ordered.tile(g0, g1, row_idx)) - (W @ self.E_grid[:, g0:g1])
+        return self._ordered.tile(g0, g1, row_idx) - (W @ self.E_grid[:, g0:g1])
 
     def sample_means_k(self, dec, keep_sp: np.ndarray, row_idx: np.ndarray | None = None) -> np.ndarray:
         G_sp = int(np.sum(keep_sp))
@@ -815,7 +866,7 @@ class _NullCenteredLog1pMatrix(_BinaryCloglogMatrix):
             if len(idx_s) == 0:
                 continue
             rows = row_idx[idx_s] if row_idx is not None else idx_s
-            s_sum = np.asarray(self.S_csr[rows].sum(axis=0)).ravel()[keep_sp]
+            s_sum = self._ordered.product(np.ones((len(rows), 1)), rows, transpose=True, team=team())[keep_sp, 0]
             w_sum = np.asarray(self.W_int[rows].sum(axis=0)).ravel()
             out[s_i] = (s_sum - w_sum @ Ek) / float(len(rows))
         return out
@@ -825,12 +876,19 @@ class _NullCenteredLog1pMatrix(_BinaryCloglogMatrix):
         W_full = np.zeros((G, Vw.shape[1]), dtype=np.float64)
         W_full[keep_sp] = Vw
         EV = self.E_grid[:, keep_sp] @ Vw
-        S, W = (self.S_csr, self.W_int) if row_idx is None else (self.S_csr[row_idx], self.W_int[row_idx])
-        return np.concatenate(share_out(lambda b: S[b] @ W_full - W[b] @ EV, blocks_of(S.shape[0])))
+        W = self.W_int if row_idx is None else self.W_int[row_idx]
+        result = self._ordered.product(W_full, row_idx, team=team())
+        for b in blocks_of(len(result)):
+            result[b] -= _csr_rows(W, b) @ EV
+        return result
 
     def rmatmat_k(self, U_mat: np.ndarray, keep_sp: np.ndarray, row_idx: np.ndarray | None = None) -> np.ndarray:
-        S, W = (self.S_csr, self.W_int) if row_idx is None else (self.S_csr[row_idx], self.W_int[row_idx])
-        parts = share_out(lambda b: (S[b].T @ U_mat[b], W[b].T @ U_mat[b]), blocks_of(S.shape[0]))
+        rows = self._ordered.indices(row_idx)
+        cuts = blocks_of(len(rows))
+        def part(b):
+            W = _csr_rows(self.W_int, b) if row_idx is None else self.W_int[rows[b]]
+            return self._ordered.product(U_mat[b], rows[b], transpose=True, team=team()), W.T @ U_mat[b]
+        parts = share_out(part, cuts)
         return sum(p for p, _ in parts)[keep_sp] - self.E_grid[:, keep_sp].T @ sum(q for _, q in parts)
 
 
@@ -959,6 +1017,7 @@ def _block_krylov_svd(
     freqs = np.arange(1, b + 1, dtype=np.float64)
     Q, _ = np.linalg.qr(np.cos(np.pi * t_ord[:, None] * freqs[None, :]), mode="reduced")
     Z = rmatmat_fn(Q)
+    del Q
 
     blocks: list[np.ndarray] = []
     images: list[np.ndarray] = []
@@ -967,6 +1026,7 @@ def _block_krylov_svd(
         for prev in blocks + blocks:
             Y -= prev @ (prev.T @ Y)
         Q, Rn = np.linalg.qr(Y, mode="reduced")
+        del Y
         dr = np.abs(np.diag(Rn))
         ref_scale = max(float(dr[0]) if len(dr) > 0 else 1.0, 1e-12)
         keep = dr > 1e-12 * ref_scale
@@ -994,7 +1054,9 @@ def _block_krylov_svd(
     ord_e = np.argsort(ev)[::-1][:ko]
     s = np.sqrt(np.maximum(ev[ord_e], 0.0)).astype(np.float64)
     Ub = evec[:, ord_e]
-    U = sum(bl @ part for bl, part in zip(blocks, np.split(Ub, np.cumsum([bl.shape[1] for bl in blocks])[:-1])))
+    U = np.zeros((n_dim, ko))
+    for bl, part in zip(blocks, np.split(Ub, np.cumsum([bl.shape[1] for bl in blocks])[:-1])):
+        U += bl @ part
     Vt = ((Ub.T @ B) / np.maximum(s[:, None], 1e-12)).astype(np.float64)
     if ko < k_req:
         U_pad = np.zeros((n_dim, k_req), dtype=np.float64)
@@ -1042,8 +1104,11 @@ class DomainModel:
         is_pp = isinstance(X, _BinaryCloglogMatrix)
         is_sp = (not is_pp) and sp.issparse(X)
         use_csr_row_stream = (
-            (is_sp and X_csc is None)
-            or (isinstance(X, _NullCenteredLog1pMatrix) and X._S_csc_cache is None)
+            N > 5_000
+            and (
+                (is_sp and X_csc is None)
+                or (isinstance(X, _NullCenteredLog1pMatrix) and X._columns is None)
+            )
         )
         if is_sp and X_csc is None and not use_csr_row_stream:
             X_csc = X.tocsc()
@@ -1099,28 +1164,7 @@ class DomainModel:
             blk_r = max(16, min(2048 if N > 50_000 else 1024, int(1_500_000 // max(nnz_2hop * max(1, len(blocks_of(N))), 1))))
             spans = [(r0, min(N, r0 + blk_r)) for r0 in range(0, N, blk_r)]
 
-            def _sp_tile(span):
-                r0, r1 = span
-                p0, p1 = int(S_csr.indptr[r0]), int(S_csr.indptr[r1])
-                Sb = sp.csr_matrix(
-                    (S_csr.data[p0:p1], S_csr.indices[p0:p1], S_csr.indptr[r0 : r1 + 1] - p0),
-                    shape=(r1 - r0, G),
-                    copy=False,
-                )
-                G0_b = G0_csr[r0:r1]
-                G2_b = G0_b @ G0_csr
-                Y = G0_b @ S_csr
-                Z = G2_b @ S_csr
-                sd64 = np.asarray(Sb.data, dtype=np.float64)
-                yd64 = np.asarray(Y.data, dtype=np.float64)
-                return (
-                    np.bincount(Sb.indices, weights=sd64 * sd64, minlength=G).astype(np.float64, copy=False),
-                    np.asarray(Sb.multiply(Y).sum(axis=0), dtype=np.float64).ravel(),
-                    np.bincount(Y.indices, weights=yd64 * yd64, minlength=G).astype(np.float64, copy=False),
-                    np.asarray(Y.multiply(Z).sum(axis=0), dtype=np.float64).ravel(),
-                )
-
-            for p0, p1, p2, p3 in share_out(_sp_tile, spans):
+            for p0, p1, p2, p3 in share_out(_cpu.forms(S_csr, G0_csr), spans):
                 s_x2 += p0
                 s_xgx += p1
                 s_gx2 += p2
@@ -1177,10 +1221,31 @@ class DomainModel:
             rho0 = np.where(var_g > 1e-8, s_xgx / (N * var_g + 1e-12), 0.0)
             rho2 = np.where(var_g > 1e-8, s_gxg2x / np.maximum(s_gx2, 1e-12), 0.0)
         else:
-          for g0 in range(0, G, chunk_g):
-              g1 = min(G, g0 + chunk_g)
+          # A gene is independent of the other columns. Walk cache-sized panels in parallel.
+          target = max(16, (2 ** 18 // max(N, 1)) // 16 * 16)
+          # The reduction along a contiguous axis of width one is pairwise;
+          # avoid creating a new singleton tail when splitting larger tiles.
+          # Binary residuals include saturation curves evaluated by BLAS and
+          # vector exponentials. Different call boundaries or thread pools can
+          # change their rounding. Keep the reference layout and peak space.
+          intact = is_pp and not isinstance(X, _NullCenteredLog1pMatrix)
+          block = chunk_g if intact else min(chunk_g, target)
+          chunks = []
+          for base in range(0, G, chunk_g):
+              size = min(G-base, chunk_g)
+              # Even panels avoid a short remainder, where an intermediate
+              # would change from a column-major to a row-major operation.
+              count = -(-size // block)
+              chunks.extend((base+(size*j)//count, base+(size*(j+1))//count) for j in range(count))
+          def measure(chunk):
+              g0, g1 = chunk
               if is_pp:
                   Xb = X.dense_col_chunk(g0, g1, row_idx=row_idx)
+                  # A full-width CSR row selection has C order, including
+                  # when evaluated in cache-sized panels. Keep its reduction
+                  # order rather than that of a partial CSC column selection.
+                  if row_idx is not None and G <= chunk_g and isinstance(X, _NullCenteredLog1pMatrix):
+                      Xb = np.ascontiguousarray(Xb)
                   if not np.all(np.isfinite(Xb)):
                       raise ValueError("Count expression matrix X contains NaN or Inf values.")
               elif is_sp:
@@ -1204,7 +1269,7 @@ class DomainModel:
               var_g[g0:g1] = vb
               rho0[g0:g1] = r0
               rho2[g0:g1] = r2
-
+          share_out(measure, chunks, 1 if intact else None)
 
         sd_g = np.sqrt(var_g)
 
@@ -1282,7 +1347,8 @@ class DomainModel:
                 blk = X_r[rows] if is_sp else np.asarray(X[rows], dtype=np.float64)
                 proj[i0:i1] = np.asarray(blk @ WV_full, dtype=np.float64)
         if n_samples <= 1 or sample_mu_k is None or sample_codes_rows is None:
-            return proj - mu[keep_sp] @ WV_k
+            proj -= mu[keep_sp] @ WV_k
+            return proj
         shifts = sample_mu_k @ WV_k
         return proj - shifts[sample_codes_rows]
 
@@ -1324,7 +1390,8 @@ class DomainModel:
 
         def _sub_means(M_in: np.ndarray, Vw: np.ndarray) -> np.ndarray:
             if sample_mu_k is None:
-                return M_in - (mu_k @ Vw)[None, :]
+                M_in -= (mu_k @ Vw)[None, :]
+                return M_in
             return M_in - (sample_mu_k @ Vw)[dec.sample_codes]
 
         def _rmat_means(U_mat: np.ndarray, rows: np.ndarray | None) -> np.ndarray:
@@ -1344,10 +1411,10 @@ class DomainModel:
             Xk_csr = X_csc[:, keep_sp].tocsr() if X_csc is not None else (X_csr if X_csr is not None else X.tocsr())[:, keep_sp]
             def raw_mm(V_mat: np.ndarray) -> np.ndarray:
                 Vw = V_mat * w_k[:, None]
-                return _sub_means(np.concatenate(share_out(lambda b: np.asarray(Xk_csr[b] @ Vw, dtype=np.float64), blocks_of(N))), Vw)
+                return _sub_means(_product(Xk_csr, Vw), Vw)
             def raw_rmm(U_mat: np.ndarray, rows: np.ndarray | None = None) -> np.ndarray:
                 Xr = Xk_csr if rows is None else Xk_csr[rows]
-                return (sum(share_out(lambda b: np.asarray(Xr[b].T @ U_mat[b], dtype=np.float64), blocks_of(len(U_mat)))) - _rmat_means(U_mat, rows)) * w_k[:, None]
+                return (sum(share_out(lambda b: np.asarray(_csr_rows(Xr, b).T @ U_mat[b], dtype=np.float64), blocks_of(len(U_mat)))) - _rmat_means(U_mat, rows)) * w_k[:, None]
         else:
             r_chunk = max(1, int(_ROW_CHUNK_ELEMS // max(G, 1)))
             def raw_mm(V_mat: np.ndarray) -> np.ndarray:
@@ -1390,6 +1457,18 @@ class DomainModel:
             S = csr[ix] if len(kept) == csr.shape[1] else csr[ix][:, kept]
             return sp.csr_matrix((S.data * w[S.indices], S.indices, S.indptr), shape=S.shape), L
 
+        if model:
+            def columns(tile, ix):
+                j = kept[tile]
+                # Materialise consecutive runs only. A few observed genes can
+                # span a much wider axis than the scratch tile.
+                runs = np.split(j, 1 + np.flatnonzero(np.diff(j) != 1))
+                panels = [X._ordered.tile(int(r[0]), int(r[-1]) + 1, ix) for r in runs]
+                Y = panels[0] if len(runs) == 1 else np.concatenate(panels, axis=1)
+                Y *= w[tile]
+                return Y
+            rows.columns = columns
+            rows.entries = csr.nnz
         return rows, B
 
 
@@ -1430,6 +1509,7 @@ class DomainModel:
         res.edge_integrity = res.edge_integrity[place]
         return res
 
+    @workers
     def fit(self, dec: SpatialComplex, X: np.ndarray | sp.spmatrix, n_domains: int | None = None, _allow_count_model: bool = True) -> DomainResult:
         """The domains of a tissue; n_domains: their number, if it is given."""
         # Cells and genes are brought into one order here. No sum, tie or limit behind this line knows how they are sorted in the input
@@ -1526,6 +1606,7 @@ class DomainModel:
             unit = np.sqrt(np.mean((unit - t.smooth(unit, WIDE)) ** 2))
             V, V_free = np.hstack([V, unit * of_products(M)]), [np.hstack([P, unit * Q]) for P, Q in zip(V_free, M_free)]
         # Every cell as programs see it that it had no part in: how many domains there are, and what a small structure is, is judged on these values
+        del A
         Z, Z_free = project(w_g, V), unseen(w_g, V_free)
         self._shown = self._shared(t, Z_free, s_exp, dec)                  # the programs that the embedding consists of
 
@@ -1691,7 +1772,9 @@ class DomainModel:
         U, Vt = svd_flip(U, Vt, u_based_decision=False)
         there = _smoother_than_noise(smooth, mm(Vt.T), s)
         there[0] = True
-        return Vt[there].T.copy(), spread(U[:, there] / np.maximum(s[there], 1e-300)), sample_mu
+        # A cross-fitted null consumes the directions only, not their preimages.
+        preimages = None if seen is not None else spread(U[:, there] / np.maximum(s[there], 1e-300))
+        return Vt[there].T.copy(), preimages, sample_mu
 
     @staticmethod
     def _states(mm, rmm, n: int, n_genes: int, seen: np.ndarray | None = None) -> np.ndarray:
@@ -1882,7 +1965,16 @@ class DomainModel:
             return least
 
         if counts:
-            total, sums = np.where(X.empty, 0.0, X.L), sum(share_out(lambda b: np.asarray((H[:, b] @ X.counts(b)).todense()), blocks_of(N)))
+            total = np.where(X.empty, 0.0, X.L)
+            step = max(1, min(65536, N * 2**20 // max(1, X.S_csr.nnz)))
+            def totals(b):
+                value = np.zeros((dec.n_samples, X.shape[1]))
+                for lo in range(b.start, b.stop, step):
+                    r = slice(lo, min(lo + step, b.stop))
+                    A = X.counts(r)
+                    np.add.at(value, (np.repeat(code[r], np.diff(A.indptr)), A.indices), A.data)
+                return value
+            sums = sum(share_out(totals, blocks_of(N)))
             profile, overall = sums / np.maximum(np.asarray(H @ total), 1e-300)[:, None], np.maximum(sums.sum(axis=0) / max(float(total.sum()), 1e-300), 1e-300)
         between, halves, least, asked = _BetweenPlaceBinary(X, dec) if binary else None, [], 1.0, 2 * 2 * len(ROUNDS)
         for seen in (fold % 2 == 0, fold % 2 == 1):
@@ -1907,7 +1999,12 @@ class DomainModel:
             if counts:
                 B, size = np.zeros((len(mu), V.shape[1])), total
                 B[keep] = (w / np.maximum(self._w_even, 1e-300) / np.sqrt(overall))[keep, None] * V
-                Y = np.concatenate(share_out(lambda b: np.asarray(X.counts(b) @ B), blocks_of(N))) - total[:, None] * (profile @ B)[code]
+                Y = np.empty((N, B.shape[1]))
+                levels = profile @ B
+                def apply(b):
+                    Y[b] = X.counts(b) @ B
+                    Y[b] -= total[b, None] * levels[code[b]]
+                share_out(apply, blocks_of(N, step))
             else:
                 Y = self._project_rows_linear(values, np.arange(N), keep, w, V, mu, 1, None, None, X_csr=X_csr)
                 Y -= level(Y, 1.0 - seen)

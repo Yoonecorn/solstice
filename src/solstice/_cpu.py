@@ -1,0 +1,175 @@
+"""Ordered matrix operations. A compiler is optional; NumPy and SciPy define the contract.
+
+A band is a collection of contiguous slices of the same sorted CSR, not
+another sparse representation. Both directions use the original row order.
+Only disjoint output regions are written concurrently. A transposed product
+still visits repeated and reordered observations in the order requested.
+"""
+from __future__ import annotations
+
+import numpy as np
+import scipy.sparse as sp
+from scipy.cluster.hierarchy import linkage as _linkage
+
+try:
+    from . import _ordered as native
+except ImportError:
+    native = None
+
+
+_INDEX_LIMIT = np.iinfo(np.int32).max
+_REAL = (np.dtype('float32'), np.dtype('float64'))
+
+
+def _csr32(A):
+    return (native is not None and A.format == "csr" and min(A.shape) > 0
+            and max(A.shape) < _INDEX_LIMIT and A.nnz < _INDEX_LIMIT
+            and A.indices.dtype == A.indptr.dtype == np.int32
+            and len(A.data) == len(A.indices) == A.nnz)
+
+
+class Bands:
+    """A lazy index for repeated products with one immutable CSR matrix."""
+
+    def __init__(self, A, team):
+        self.A = A
+        n, g = A.shape
+        self._index = None
+        if _csr32(A) and A.has_canonical_format and A.dtype == np.float64:
+            # 1024 rows of a 32-column right operand occupy 256 KiB.
+            # Spend at most one extra cut per nonzero for a very sparse A.
+            bands = min(max(team, -(-g // 1024)), max(1, A.nnz // n))
+            self._index = native.Bands(A, -(-g // bands), team)
+        self.rows = np.arange(n, dtype=np.int32 if self._index is not None else np.intp)
+
+    def variation(self, inv, W, team):
+        if self._index is None or not _csr32(W) or W.dtype != np.float64:
+            return None
+        d = np.asarray(W.sum(axis=1)).ravel()
+        diagonal, cross = self._index.variation(W, inv, d, team)
+        return np.maximum(0., diagonal - cross)
+
+    def indices(self, rows):
+        if rows is None:
+            return self.rows
+        rows = np.asarray(rows)
+        if rows.ndim != 1 or rows.dtype.kind not in 'iu':
+            raise IndexError("expected a vector of row numbers")
+        if np.any(rows < 0) or np.any(rows >= len(self.rows)):
+            raise IndexError("row outside matrix")
+        return np.ascontiguousarray(rows, dtype=self.rows.dtype)
+
+    def product(self, B, rows=None, transpose=False, team=1):
+        if self._index is not None:
+            return self._index.product(self.indices(rows), np.asarray(B, dtype=np.float64), transpose, team)
+        A = self.A if rows is None else self.A[self.indices(rows)]
+        if transpose or team <= 1 or A.shape[0] < 4096:
+            return (A.T if transpose else A) @ B
+        from .solver import blocks_of, share_out
+        step = max(1, min(65536, A.shape[0] * (2 ** 19) // max(A.nnz, 1)))
+        panels = blocks_of(A.shape[0], step)
+        if len(panels) <= 1:
+            return A @ B
+        def _slice(b):
+            lo, hi = A.indptr[b.start], A.indptr[b.stop]
+            return sp.csr_matrix((A.data[lo:hi], A.indices[lo:hi], A.indptr[b.start:b.stop + 1] - lo), shape=(b.stop - b.start, A.shape[1])) @ B
+        return np.concatenate(share_out(_slice, panels, team))
+
+    def tile(self, a, b, rows=None):
+        if self._index is not None:
+            return self._index.tile(self.indices(rows), a, b)
+        A = self.A if rows is None else self.A[self.indices(rows)]
+        return A[:, a:b].toarray(order="C")
+
+
+def forms(X, G):
+    """Y = G X, Z = (G G) X. Return per-column sums of X², XY, Y² and YZ.
+
+    Preserve the order of G @ G, including unsorted column indices. The
+    native kernel computes Y and the entries of Z needed for YZ one row at
+    a time. X and G remain immutable until all blocks have been processed.
+    """
+    fast = None
+    if _csr32(X) and _csr32(G) and G.dtype == np.float64 and X.dtype in _REAL and X.has_canonical_format:
+        fast = (native.Forms32 if X.dtype == np.float32 else native.Forms64)(X, G)
+
+    def evaluate(span):
+        lo, hi = span
+        W = G[lo:hi]
+        P = W @ G
+        if fast is not None and _csr32(P):
+            return fast.sum(lo, P)
+        A, B, C = X[lo:hi], W @ X, P @ X
+        return (np.bincount(A.indices, weights=A.data.astype(float) ** 2, minlength=X.shape[1]),
+                np.asarray(A.multiply(B).sum(axis=0), dtype=float).ravel(),
+                np.bincount(B.indices, weights=B.data.astype(float) ** 2, minlength=X.shape[1]),
+                np.asarray(B.multiply(C).sum(axis=0), dtype=float).ravel())
+
+    return evaluate
+
+
+def walk(P, F, times, team):
+    """Fast graph power, or None when SciPy must perform the products."""
+    if not _csr32(P) or F.dtype not in _REAL or not 0 < times < _INDEX_LIMIT:
+        return None
+    if P.dtype != F.dtype:
+        P = sp.csr_matrix((P.data.astype(F.dtype), P.indices, P.indptr), shape=P.shape)
+    out = (native.walk32 if F.dtype == np.float32 else native.walk64)(P, F, times, team)
+    # Following operations reduce along contiguous axes in a different order.
+    if not F.flags.c_contiguous:
+        result = np.empty_like(F)
+        result[...] = out
+        return result
+    return out
+
+
+def linkage(X, method):
+    if native is not None and method == "ward" and X.ndim == 2 and len(X) > 1 and X.shape[1] and np.isfinite(X).all():
+        return native.ward(np.asarray(X, dtype=float))
+    return _linkage(X, method=method)
+
+
+def nearest(X, C, turns, drop, tolerance):
+    """Return labels and centres only when every comparison is unambiguous.
+
+    On a tie (including a possible floating-point tie) the caller replays the
+    original NumPy operations from the original, unchanged centres.
+    """
+    if native is not None and X.dtype == C.dtype == np.float64 and len(X) and X.shape[1]:
+        return native.assign(X, C, turns, drop, tolerance)
+    return None
+
+
+def posterior(L, old=None, beta=0.0):
+    """Update all row probabilities. NumPy evaluates exp on both paths."""
+    if native is None or not L.flags.c_contiguous or L.dtype not in _REAL:
+        Z = L if old is None else L + beta * old
+        Z = np.exp(Z - Z.max(axis=1, keepdims=True))
+        Z = Z / Z.sum(axis=1, keepdims=True)
+        return Z, 0. if old is None else float(np.abs(Z - old).max())
+    Z = L.copy()
+    op = native.centre32 if L.dtype == np.float32 else native.centre64
+    op(Z, old, beta, False)
+    np.exp(Z, out=Z)
+    return Z, op(Z, old, beta, True)
+
+
+def scan(W, permutations, spread, cut):
+    """Sum local excesses for each assignment using a shared set of edge indices."""
+    scales = np.asarray(spread, dtype=np.float32)
+    fast = _csr32(W) and W.dtype == np.float32
+    if fast:
+        indices = np.stack([p[W.indices] for p in permutations]).astype(np.int32)
+
+    def add(D, noise, out):
+        if fast:
+            out += native.patches(W.indptr, W.data, indices, D, noise, scales, cut)
+        else:
+            for t, p in zip(out, permutations):
+                E = D[p]
+                Y = W @ E
+                Y2 = W @ (E * E)
+                var = np.maximum(Y2 - Y * Y, noise) * scales[:, None]
+                t += np.sum(np.maximum(Y * Y / np.maximum(var, 1e-30) - cut, 0.), axis=1, dtype=float)
+
+    return add

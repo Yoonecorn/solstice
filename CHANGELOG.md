@@ -2,6 +2,17 @@
 
 All notable changes to SOLSTICE are documented in this file.
 
+## v0.20.0 (2026-12-27)
+
+### Added & Improved
+- **Optional ordered C++17 CPU engine (`src/solstice/_ordered.cpp`, `src/solstice/_cpu.py`, `setup.py`, `MANIFEST.in`, `.github/workflows/publish.yml`, 0 new constants):** Adds optional compiled CPU kernels for banded CSR products/tiles/local-rate variation, single-row streaming 2-hop graph moments (`Forms32`/`Forms64`), 2-buffer graph walks (`walk32`/`walk64`), Ward linkage (`ward`/`gains`/`branches`/`line`), certified-margin Lloyd (`assign` with exact NumPy replay on close ties), softmax centering (`centre32`/`centre64`), and fused niche scanning (`patches`), built with `-ffp-contract=off -fno-fast-math -fno-math-errno`, pybind11 buffer protocol (zero NumPy C-API header dependency), and `std::thread` (zero OpenMP runtime dependency). Defers `numba` import until binary incidence data are present and shares one `ThreadPoolExecutor` via `@workers`.
+- **2.02x faster matched-hardware CPU geomean & every real tissue under 1.10 GiB:** Across all **42/42** real tissues (Open-15, DLPFC-5, Visium-3, Allen-18, `mob19k`; 8-thread alternating-order matched CPU), geomean wall drops **12.298 -> 6.075 s** (**2.02x** faster: Open-15 **2.27x** `8.70 -> 3.83 s`, DLPFC-7 **1.92x**, SDMBench-8 **2.64x**, DLPFC-5 **2.08x**, Visium-3 **2.34x** `30.71 -> 13.14 s`, Allen-18 **1.81x**, `mob19k` **1.57x**) and geomean host `VmHWM` drops **770.8 -> 584.4 MiB** (**-24.2%**; worst of 42 tissues `ovarian` drops **2,069.5 -> 1,124.0 MiB**, `prostate` **1,618.1 -> 1,003.5 MiB**, `brain_post` **1,591.4 -> 967.3 MiB**, `mob19k` **1,192.4 -> 938.0 MiB**, `DLPFC-7` **1,060.9 -> 737.0 MiB**).
+- **Large-scale, GPU & exact bit-identity:** Matched 8-thread `bin01_6k` drops **12.15 -> 10.27 s** (`781.5 -> 650.9 MiB`), `300k x 5k` drops **73.32 -> 58.09 s** (`2,985.3 -> 2,787.2 MiB`), `1M x 5k` drops **235.19 -> 165.79 s** (**1.42x**, `-69.4 s`; `5,902.2 -> 5,399.6 MiB`, `-502.6 MiB`, exact SHA-256), and paired Modal L4 Open-15 drops **491.04 -> 233.47 s** (**2.10x**). Preserves **42/42** bit-exact native == portable SHA-256 parity, **39/39** exact Class-4 **1.0000** Euclidean invariance, **30/30** matched-thread CPU == L4 GPU SHA-256 parity, **0/500** CUDA SVG top-500 flips, **322/322** native + **321/321** portable pure-CPU tests, **4/4** L4 GPU tests, and all **5/5** null classes (**0/90** count & binary depth, **0/40** co-exp depth, **0/9** `log1p`, **0/48** N >= 10k shuffles, **0/64** detached role-swaps, **1/1/1/1** `1k..60k` discs, **0** `peak`/`comb`/`frag5` SVG FPs).
+- **Packaging & hygiene:** Ships prebuilt `cp310..cp314` `manylinux_2_28_x86_64` wheels alongside a compiler-free `py3-none-any` portable wheel and sdist (all `twine check --strict` PASSED); removes unused local `spreads` in `src/solstice/svg.py`.
+
+### Honest Tradeoffs
+- Prebuilt native wheels target Linux x86-64 (`manylinux_2_28`, CPython 3.10–3.14); macOS/Windows/ARM64 installs use the portable pure-Python wheel or compile `_ordered.cpp` from sdist if a C++17 compiler is available. The pure-Python fallback cuts RAM -11% (1M **-824 MiB** at `5,078 MiB`) and matches v0.19.0 wall (**11.98 vs 12.30 s** geomean; 1M `243.08 vs 235.19 s`, +3.4%) without native CPU speedups.
+
 ## v0.19.0 (2026-12-26)
 
 ### Added & Improved

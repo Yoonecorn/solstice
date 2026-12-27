@@ -22,7 +22,8 @@ from __future__ import annotations
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.cluster.hierarchy import linkage
+from scipy.spatial.distance import squareform
+from ._cpu import linkage, native, nearest, posterior
 
 from .solver import again, blocks_of, share_out
 
@@ -41,8 +42,7 @@ def _evenly(n: int, most: int, shift: float = 0.0) -> np.ndarray:
 
 
 def _softmax(L: np.ndarray) -> np.ndarray:
-    L = np.exp(L - L.max(axis=1, keepdims=True))
-    return L / L.sum(axis=1, keepdims=True)
+    return posterior(L)[0]
 
 
 class Neighbourhood:
@@ -62,6 +62,7 @@ class Neighbourhood:
         self.mean.sort_indices()
         self.blocks = [(b, self.votes[b].astype(np.float32)) for b in blocks_of(self.n)]
         self._slopes = None
+        self._adjoint = None
 
     def smooth(self, F: np.ndarray, times: int) -> np.ndarray:
         """Means over the contacts, so many times."""
@@ -69,7 +70,11 @@ class Neighbourhood:
 
     def spread(self, F: np.ndarray, times: int) -> np.ndarray:
         """The transpose of smooth()."""
-        return again(self.mean.T.tocsr(), F, times) if times and self.contacts.nnz else F
+        if not times or not self.contacts.nnz:
+            return F
+        if self._adjoint is None:
+            self._adjoint = self.mean.T.tocsr()
+        return again(self._adjoint, F, times)
 
     def rounds(self, Z: np.ndarray, weight: np.ndarray | None, after: tuple[int, ...]):
         """Weighted means of the columns of Z over the contacts, after so many rounds of averaging (one array for each), in single precision."""
@@ -77,7 +82,13 @@ class Neighbourhood:
         X, done = np.hstack([w * Z, w]).astype(np.float32), 0
         for q in after:
             X, done = self.smooth(X, q - done), q
-            yield X[:, :-1].astype(np.float64) / np.maximum(X[:, -1:], 1e-3) if self.contacts.nnz else Z * (w > 0.0)
+            if self.contacts.nnz:
+                view = X[:, :-1].astype(np.float64)
+                view /= np.maximum(X[:, -1:], 1e-3)
+                yield view
+                del view
+            else:
+                yield Z * (w > 0.0)
 
     def slopes(self) -> list[list[sp.csr_matrix]]:
         """Least-squares gradient of a field, every contact counting alike: for every block of cells one matrix for each dimension."""
@@ -130,7 +141,7 @@ class Map:
         R, beta = _softmax(L), np.float32(self.beta)
         for _ in range(sweeps if t.contacts.nnz else 0):
             R = np.concatenate([_softmax(L[b] + beta * (V @ R)) for b, V in t.blocks])
-        return R.argmax(axis=1)
+        return R.argmax(axis=1).astype(np.min_scalar_type(R.shape[1]-1))
 
 
 def _mixture(X: np.ndarray, R: np.ndarray, XX: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
@@ -154,8 +165,7 @@ def _learn(X: np.ndarray, R: np.ndarray, beta: float | None, turns: int = 60) ->
         if beta is None:                                      # the median advantage of the best group over the next one: votes and field weigh alike
             two = np.partition(L, -2, axis=1)[:, -2:] if L.shape[1] > 1 else np.zeros((1, 2))
             beta = float(np.median(two[:, 1] - two[:, 0]))
-        new = _softmax(L + beta * R)
-        change, R = float(np.abs(new - R).max()), new
+        R, change = posterior(L, R, beta)
         if change < 1e-2 and it >= 6:
             break
     return rest - float(np.sum(R * L) + 0.5 * beta * np.sum(R * R) - np.sum(R * np.log(np.maximum(R, 1e-300)))) / len(X), Map(B, c, beta)
@@ -170,17 +180,23 @@ def _shares(lab: np.ndarray) -> np.ndarray:
 
 def _means(X: np.ndarray, lab: np.ndarray) -> np.ndarray:
     k = int(lab.max()) + 1
-    at = sp.csr_matrix((np.ones(len(lab)), (lab, np.arange(len(lab)))), shape=(k, len(lab)))
+    # One entry per input column, in order. A column scatter preserves the
+    # increasing order of the cells summed at every centroid.
+    at = sp.csc_matrix((np.ones(len(lab)), lab, np.arange(len(lab)+1)), shape=(k, len(lab)))
     return np.asarray(at @ X) / np.maximum(np.bincount(lab, minlength=k), 1)[:, None]
 
 
 def _nearest(X: np.ndarray, C: np.ndarray, turns: int = 30) -> np.ndarray:
     """Lloyd's algorithm from the centres C; centres without cells are left out."""
+    tolerance = 1e-3
+    result = nearest(X, C, turns, True, tolerance)
+    if result is not None:
+        return result[0]
     last = None
     for _ in range(turns):
         lab = (np.einsum("ij,ij->i", C, C)[None] - 2.0 * (X @ C.T)).argmin(axis=1)
         lab = np.unique(lab, return_inverse=True)[1].ravel()
-        if last is not None and np.count_nonzero(lab != last) <= 1e-3 * len(lab):
+        if last is not None and np.count_nonzero(lab != last) <= tolerance * len(lab):
             break
         last, C = lab, _means(X, lab)
     return lab
@@ -188,6 +204,8 @@ def _nearest(X: np.ndarray, C: np.ndarray, turns: int = 30) -> np.ndarray:
 
 def branches(tree: np.ndarray, k: int) -> np.ndarray:
     """The k branches of a tree over n points: branch of every point."""
+    if native is not None:
+        return native.branches(tree, int(k))
     n = len(tree) + 1
     top = np.arange(2 * n - 1)
     for i in range(n - min(k, n)):
@@ -227,6 +245,7 @@ class Consensus:
             told, cells = np.where(half[:, None], V, U) @ W, free @ W
             both, size, all_ = (float(weight @ np.einsum("ij,ij->i", a, b)) for a, b in ((told, cells), (told, told), (cells, cells)))
             self.say.append(max(both, 0.0) ** 2 / max(size * all_, 1e-300))
+            del X, F, U, V, told, cells
         self.say = np.array(self.say) if max(self.say) > 0.0 else np.ones(len(ROUNDS))
         self._agree(labels)
         return self._domains(t, labels)
@@ -258,13 +277,22 @@ class Consensus:
         """Which group of every map each cell is in: cells x groups of all maps, the root of what the map has to say (in all 1) or zero."""
         at = np.cumsum([0] + [len(m.level) for maps in self.maps for m in maps])
         n, q, say = len(labels[0]), len(labels), np.repeat(self.say, [len(maps) for maps in self.maps])
-        return sp.csr_matrix((np.tile(np.sqrt(say / say.sum()), n), (np.stack(labels, axis=1) + at[:-1]).ravel(), np.arange(0, n * q + 1, q)), shape=(n, at[-1]))
+        dtype = np.int32 if max(at[-1], n*q) < 2**31 else np.int64
+        groups = np.empty((n, q), dtype=dtype)
+        for j, label in enumerate(labels):
+            np.add(label, at[j], out=groups[:, j], dtype=dtype, casting="unsafe")
+        return sp.csr_matrix((np.tile(np.sqrt(say / say.sum()), n), groups.ravel(), np.arange(0, n * q + 1, q, dtype=dtype)), shape=(n, at[-1]))
 
     def _agree(self, labels: list[np.ndarray]) -> None:
         """The k branches of the tree over the agreement of the maps, each as the mean of its cells in _shown()."""
-        H = self._shown(labels)
-        M = H[_evenly(H.shape[0], 2500)].toarray()
-        tree = linkage(np.maximum(1.0 - M @ M.T, 0.0)[np.triu_indices(len(M), 1)], method="average")
+        marks = _evenly(len(labels[0]), 2500)
+        M = self._shown([x[marks] for x in labels]).toarray()
+        distance = M @ M.T
+        np.subtract(1.0, distance, out=distance)
+        np.maximum(distance, 0., out=distance)
+        short = squareform(distance, checks=False)
+        del distance
+        tree = linkage(short, method="average")
         most = len(np.unique(M, axis=0))
         for k in range(min(self.k, most), most + 1):              # a branch that no cell agrees with most is no domain: then the next branch counts
             table = _means(M, branches(tree, k))

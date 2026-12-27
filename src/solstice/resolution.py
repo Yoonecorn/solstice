@@ -25,7 +25,8 @@ from functools import lru_cache
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.cluster.hierarchy import fcluster
+from ._cpu import linkage, native, nearest
 from scipy.stats import t as student_t
 
 from .solver import share_out
@@ -64,23 +65,39 @@ def cut_leaves(Y: np.ndarray, n_leaf: int, start: tuple[np.ndarray, np.ndarray, 
     n, (P, sub, tree) = len(Y), start
     t = fcluster(tree, n_leaf, criterion="maxclust") - 1
     C = np.stack([sub[t == q].mean(axis=0) for q in range(int(t.max()) + 1)])
-    last = None
-    for _ in range(n_iter):
-        lab = np.argmin(np.sum(C * C, axis=1)[None, :] - 2.0 * (P @ C.T), axis=1)
-        if last is not None and np.count_nonzero(lab != last) <= 1e-3 * len(lab):
-            break
-        last = lab
-        m = np.bincount(lab, minlength=len(C)).astype(np.float64)
-        S = sp.csr_matrix((np.ones(len(P)), (lab, np.arange(len(P)))), shape=(len(C), len(P))) @ P
-        C = np.where(m[:, None] > 0, S / np.maximum(m, 1.0)[:, None], C)
+    tolerance = 1e-3
+    result = nearest(P, C, n_iter, False, tolerance)
+    if result is not None:
+        _, C = result
+    else:
+        last = None
+        for _ in range(n_iter):
+            lab = np.argmin(np.sum(C * C, axis=1)[None, :] - 2.0 * (P @ C.T), axis=1)
+            if last is not None and np.count_nonzero(lab != last) <= tolerance * len(lab):
+                break
+            last = lab
+            m = np.bincount(lab, minlength=len(C)).astype(np.float64)
+            S = sp.csr_matrix((np.ones(len(P)), (lab, np.arange(len(P)))), shape=(len(C), len(P))) @ P
+            C = np.where(m[:, None] > 0, S / np.maximum(m, 1.0)[:, None], C)
+    result = nearest(Y, C, 1, False, 0.)
+    if result is not None:
+        return result[0]
+    # Store the final distances in the output of the same blocked matrix multiplication.
     out = np.empty(n, dtype=np.int64)
-    for a in range(0, n, 65536):
-        out[a : a + 65536] = np.argmin(np.sum(C * C, axis=1)[None, :] - 2.0 * (Y[a : a + 65536] @ C.T), axis=1)
+    mass = np.sum(C * C, axis=1)
+    step = 65_536
+    for a in range(0, n, step):
+        z = Y[a : a + step] @ C.T
+        z *= 2.
+        np.subtract(mass, z, out=z)
+        out[a : a + step] = np.argmin(z, axis=1)
     return out
 
 
 def ward_gains(M: np.ndarray, w: np.ndarray) -> np.ndarray:
     """Exact Ward agglomeration of points M with masses w; entry K-2 is the drop of within-group variance from K-1 to K groups."""
+    if native is not None and M.flags.c_contiguous and np.all(w > 0.):
+        return native.gains(np.asarray(M, dtype=float), np.asarray(w, dtype=float))
     M, w = np.array(M, dtype=np.float64), np.array(w, dtype=np.float64)
     n = len(w)
     alive = np.ones(n, dtype=bool)
@@ -123,12 +140,16 @@ def _gains_on_a_line(x: np.ndarray, n_leaf: int, start: np.ndarray) -> np.ndarra
     """ward_gains() of the leaves of a k-means cut of the sorted values x; on a line only neighbours are merged."""
     n, total = len(x), np.concatenate([[0.0], np.cumsum(x)])
     at = np.unique(np.concatenate([[0], start, [n]]))
-    for _ in range(60):
-        m = np.diff(total[at]) / np.diff(at)
-        new = np.unique(np.concatenate([[0], np.searchsorted(x, 0.5 * (m[1:] + m[:-1])), [n]]))
-        if np.array_equal(new, at):
-            break
-        at = new
+    turns = 60
+    if native is not None:
+        at = native.line(x, at, turns)
+    else:
+        for _ in range(turns):
+            m = np.diff(total[at]) / np.diff(at)
+            new = np.unique(np.concatenate([[0], np.searchsorted(x, 0.5 * (m[1:] + m[:-1])), [n]]))
+            if np.array_equal(new, at):
+                break
+            at = new
     w, m = (np.diff(at) / n).tolist(), (np.diff(total[at]) / np.diff(at)).tolist()
     cost = [w[i] * w[i + 1] / (w[i] + w[i + 1]) * (m[i] - m[i + 1]) ** 2 for i in range(len(w) - 1)]
     out = np.empty(len(cost))

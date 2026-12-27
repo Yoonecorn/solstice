@@ -13,14 +13,13 @@ that it is not noise (1 - q, Benjamini & Hochberg). Then the whole profile is ta
 """
 from __future__ import annotations
 
-import threading
-
 import numpy as np
 import scipy.sparse as sp
 from scipy.special import ndtr
 
 from .canonical import compact_groups
 from .solver import cores, share_out
+from . import _cpu
 
 BLOCK = 1024
 CUT = 4.0
@@ -82,64 +81,65 @@ def hot_programs(rows, B: np.ndarray, noise: np.ndarray, even: np.ndarray, rmm, 
     blocks, quarters, quarter = groups_of(BLOCK), groups_of(BLOCK // 4), np.empty(n, dtype=np.int64)
     for i, q in enumerate(quarters):
         quarter[q] = i
-    crew = max(1, min(cores(), 4))
+    # Each worker holds one tile and the sparse data of a neighbourhood.
+    crew = cores()
     tiles = [slice(a, min(a + 512, n_genes)) for a in range(0, n_genes, 512)]
-    B_known, M_known, mine = B @ known, M @ known, threading.local()
+    B_known, M_known = B @ known, M @ known
 
-    def room(name: str, m: int, cols: int) -> np.ndarray:
-        """Bounded 512-column C-contiguous scratch buffer that a thread reuses across tiles."""
-        need = m * cols
-        a = getattr(mine, name, None)
-        if a is None or a.size < need:
-            a = np.empty((m + m // 4) * max(cols, 512), dtype=np.float32)
-            setattr(mine, name, a)
-        return a[:need].reshape(m, cols)
+    # Precompute row projections only if they take no more space than the
+    # original stored measurements. Otherwise work a neighbourhood at a time.
+    by_gene = getattr(rows, "columns", None)
+    if by_gene is not None and (_cpu.native is None or n * (len(B) + known.shape[1]) > rows.entries):
+        by_gene = None
 
-    def prepare_rest(ix: np.ndarray):
-        """Prepare sparse/dense rows and low-rank projection factors for cells ix without full dense materialization."""
+    def coordinates(ix: np.ndarray):
         S, L = rows(ix)
+        if sp.issparse(S):
+            S = sp.csr_matrix(((S.data * np.repeat(even[ix], np.diff(S.indptr))).astype(np.float32), S.indices, S.indptr), shape=S.shape)
+        else:
+            S = even[ix, None] * S
+        return S, even[ix, None] * L, S @ known
+
+    if by_gene is not None:
+        # The projection used to require a copy of all expressed values of
+        # every neighbourhood at once. Its sufficient statistics cost a row
+        # of coefficients per observation and can be computed in panels.
+        size = max(1, 2**20 // n_genes)
+        F = np.empty((n, len(B)))
+        K = np.empty((n, known.shape[1]))
+        for a in range(0, n, size):
+            part = np.arange(a, min(a+size, n))
+            _, F[part], K[part] = coordinates(part)
+
+    def rest(ix: np.ndarray):
+        """Residuals in gene tiles. The projection on known programs is shared over the tiles."""
+        if by_gene is not None:
+            S, L, score = None, F[ix], K[ix]
+        else:
+            S, L, score = coordinates(ix)
+            if sp.issparse(S):
+                S = S.tocsc()
         here, g = np.unique(group[ix], return_inverse=True)
         own = np.zeros((len(ix), len(here)))
         own[np.arange(len(ix)), g] = s[ix]
-        L = np.hstack([even[ix, None] * L, own])
-        if sp.issparse(S):
-            S = sp.csr_matrix(((S.data * np.repeat(even[ix], np.diff(S.indptr))).astype(np.float32), S.indices, S.indptr), shape=S.shape)
-            S_k = S @ known
-            S_t = S.tocsc()
-        else:
-            S = (even[ix, None] * S).astype(np.float32)
-            S_k = S @ known
-            S_t = S
-        L_full = np.hstack([L, S_k - L @ np.vstack([B_known, M_known[here]])]).astype(np.float32)
-        R_full = np.vstack([B, M[here], known.T]).astype(np.float32)
-        return S_t, L_full, R_full
-
-    def rest_tile(S_t, L_full: np.ndarray, R_full: np.ndarray, g: slice) -> np.ndarray:
-        m = L_full.shape[0]
-        cols = g.stop - g.start
-        D = room("cells", m, cols)
-        if sp.issparse(S_t):
-            S_t[:, g].toarray(out=D)
-        else:
-            D[:] = S_t[:, g]
-        D -= np.matmul(L_full, R_full[:, g], out=room("explained", m, cols))
-        return D
+        L = np.hstack([L, own])
+        L = np.hstack([L, score - L @ np.vstack([B_known, M_known[here]])]).astype(np.float32)
+        for tile in tiles:
+            if by_gene is not None:
+                D = (even[ix, None] * by_gene(tile, ix)).astype(np.float32)
+            else:
+                part = S[:, tile]
+                D = part.toarray(order="C") if sp.issparse(part) else part.astype(np.float32)
+            D -= L @ np.vstack([B[:, tile], M[here, tile], known.T[:, tile]]).astype(np.float32)
+            yield tile, D
 
     def around(b: np.ndarray) -> tuple[np.ndarray, sp.csr_matrix]:
         """The cells b and those that have a weight for them."""
         ix = np.unique(W[b].indices)
         return ix, W[b][:, ix].astype(np.float32)
 
-    def _tile_energy(ix: np.ndarray) -> float:
-        S_t, L_full, R_full = prepare_rest(ix)
-        acc = 0.0
-        for g in tiles:
-            D = rest_tile(S_t, L_full, R_full, g)
-            acc += float(np.sum(D * D, dtype=np.float64))
-        return acc
-
     some = np.array_split(np.linspace(0, n - 1, min(n, 2 * BLOCK)).astype(np.int64), 2)
-    res_energy = sum(share_out(_tile_energy, some, crew))
+    res_energy = sum(share_out(lambda ix: sum(float(np.sum(D ** 2, dtype=np.float64)) for _, D in rest(ix)), some, crew))
     tot_energy = sum(map(len, some)) * float(noise.sum())
     if res_energy <= 1e-6 * max(tot_energy, 1e-300):
         return np.zeros((n, 0)), None, dict(level=0.0, best=[], places=[], hot=0)
@@ -155,7 +155,6 @@ def hot_programs(rows, B: np.ndarray, noise: np.ndarray, even: np.ndarray, rmm, 
     def look(i: int):
         b = blocks[i]
         ix, Wb = around(b)
-        S_t, L_full, R_full = prepare_rest(ix)
         perms = [np.arange(len(ix))]
         for turn in range(turns):
             p, rng = np.empty(len(ix), dtype=np.int64), np.random.default_rng([6, 717, i, turn])
@@ -164,13 +163,9 @@ def hot_programs(rows, B: np.ndarray, noise: np.ndarray, even: np.ndarray, rmm, 
                 p[q] = rng.permutation(q)
             perms.append(p)
         T = np.zeros((len(perms), len(b)))
-        for g in tiles:
-            D = rest_tile(S_t, L_full, R_full, g)
-            for t, p in zip(T, perms):
-                E = D[p]
-                Y = Wb @ E
-                Y2 = Wb @ np.multiply(E, E, out=E)
-                t += np.sum(np.maximum(Y * Y / variance(Y, Y2, b, g) - CUT, 0.0), axis=1, dtype=np.float64)
+        add = _cpu.scan(Wb, perms, spread[b], CUT)
+        for g, D in rest(ix):
+            add(D, noise[g], T)
         T[:, ~asked[b]] = 0.0
         return T[0], np.concatenate([T[1:, quarter[b] == q].max(axis=1) for q in np.unique(quarter[b])])
 
@@ -192,12 +187,9 @@ def hot_programs(rows, B: np.ndarray, noise: np.ndarray, even: np.ndarray, rmm, 
         h = b[row[b] >= 0]
         if len(h):
             ix, Wh = around(h)
-            S_t, L_full, R_full = prepare_rest(ix)
-            for g in tiles:
-                D = rest_tile(S_t, L_full, R_full, g)
-                y = Wh @ D
-                Y[row[h], g] = y
-                V[row[h], g] = variance(y, Wh @ np.multiply(D, D, out=D), h, g)
+            for g, D in rest(ix):
+                Y[row[h], g] = y = Wh @ D
+                V[row[h], g] = variance(y, Wh @ (D * D), h, g)
     found, shares = [], []
     while len(found) < MOST:
         t = np.sum(np.maximum(Y * Y / V - CUT, 0.0), axis=1, dtype=np.float64)

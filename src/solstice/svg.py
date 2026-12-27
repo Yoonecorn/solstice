@@ -239,7 +239,7 @@ def _capture(arrays: Arrays, dec: SpatialComplex, sections: list[slice], levels:
                 share[i, a:b], extra[i, a:b] = p, np.maximum(0.0, excess / np.maximum((t ** 2).sum() * p ** 2, 1e-12))
 
     arrays.by_blocks(read, dec.N, G, width)
-    weights, spreads = np.zeros((len(sections), G)), np.zeros(len(sections))
+    weights = np.zeros((len(sections), G))
     for i, cells in enumerate(sections):
         genes, n_cells = np.flatnonzero(share[i] > 0.0), cells.stop - cells.start
         if len(genes) < 2 or n_cells < 4:
@@ -274,7 +274,7 @@ def _capture(arrays: Arrays, dec: SpatialComplex, sections: list[slice], levels:
                 w, v = votes(f, w)
                 f, spread = _shrunk(v, w * tame, p, a, T, n, None)
             if w.sum() > best + 1e-9:
-                best, weights[i, genes], spreads[i] = w.sum(), w * tame, spread
+                best, weights[i, genes] = w.sum(), w * tame
     # The last step once more, for all cells — using empirical cell-level variance of the gene vote ratio
     # so correlated cell-type markers under a spatial permutation cannot masquerade as capture-efficiency variation.
     of_all_genes = np.asarray(X @ weights.T)[np.arange(dec.N), dec.sample_codes]

@@ -63,6 +63,12 @@ def test_sparse_fill_tiled(monkeypatch):
         return old(left, right)
 
     monkeypatch.setattr(sp.csr_matrix, '__matmul__', bounded)
+    if domains._cpu.native is not None:
+        direct = domains._NullCenteredLog1pMatrix(A, d.sample_indices, dec=d)
+        assert starts == []
+        np.testing.assert_array_equal(direct.alpha_g, base.alpha_g)
+        np.testing.assert_array_equal(direct.S_csr.data, base.S_csr.data)
+    monkeypatch.setattr(domains._cpu, 'native', None)
     M = domains._NullCenteredLog1pMatrix(A, d.sample_indices, dec=d)
     assert sum(starts) == len(X)
     np.testing.assert_array_equal(M.alpha_g, base.alpha_g)

@@ -11,13 +11,15 @@ import os
 import threading
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
+from functools import lru_cache, wraps
 
 import joblib
 import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 from threadpoolctl import ThreadpoolController
+
+from . import _cpu
 
 try:
     import torch
@@ -47,10 +49,28 @@ def blocks_of(n: int, size: int = 65_536) -> list[slice]:
     return [slice(i, min(i + size, n)) for i in range(0, max(n, 1), size)]
 
 
+def workers(fn):
+    """Share one executor across the short parallel phases of a fit."""
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if getattr(_inside, "task", False) or getattr(_inside, "pool", None) is not None:
+            return fn(*args, **kwargs)
+        _inside.width = cores()
+        with ThreadPoolExecutor(_inside.width) as pool:
+            _inside.pool = pool
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                del _inside.pool, _inside.width
+    return wrapped
+
+
 def share_out(task, items: list, crew: int | None = None) -> list:
     """[task(i) for i in items], on all cores (or on a smaller crew); whatever a task calls itself stays on one."""
     global _blas_depth, _blas_ctx
-    n = 1 if getattr(_inside, "task", False) else min(crew or cores(), cores(), len(items))
+    pool = getattr(_inside, "pool", None)
+    capacity = _inside.width if pool is not None else cores()
+    n = 1 if getattr(_inside, "task", False) else min(crew or capacity, capacity, len(items))
     if n <= 1:
         return [task(i) for i in items]
 
@@ -64,6 +84,8 @@ def share_out(task, items: list, crew: int | None = None) -> list:
             _blas_ctx.__enter__()
         _blas_depth += 1
     try:
+        if pool is not None and (not crew or crew >= capacity or len(items) <= crew):
+            return list(pool.map(run, items))
         with ThreadPoolExecutor(n) as pool:
             return list(pool.map(run, items))
     finally:
@@ -76,6 +98,9 @@ def share_out(task, items: list, crew: int | None = None) -> list:
 
 def again(P: sp.csr_matrix, F: np.ndarray, times: int) -> np.ndarray:
     """P F, so many times, in the precision of F; blocks of columns are shared out over the cores."""
+    result = _cpu.walk(P, F, times, team())
+    if result is not None:
+        return result
     P, out = sp.csr_matrix((P.data.astype(F.dtype), P.indices, P.indptr), shape=P.shape), np.empty_like(F)
 
     def some(c: int) -> None:
@@ -86,6 +111,12 @@ def again(P: sp.csr_matrix, F: np.ndarray, times: int) -> np.ndarray:
 
     share_out(some, list(range(0, F.shape[1], 8)))
     return out
+
+
+def team() -> int:
+    if getattr(_inside, "task", False):
+        return 1
+    return getattr(_inside, "width", None) or cores()
 
 
 def _aggregates(K: sp.csr_matrix, smallest: int = 2000) -> list[sp.csr_matrix]:
