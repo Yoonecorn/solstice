@@ -329,12 +329,15 @@ def recover_exact_counts(
     import math
 
     Xc = X.tocsr(copy=True) if sp.issparse(X) else sp.csr_matrix(np.asarray(X))
+    Xc.sum_duplicates()
     Xc.eliminate_zeros()
     dt = Xc.dtype
-    eps = float(np.finfo(dt).eps) if np.issubdtype(dt, np.floating) else float(np.finfo(np.float64).eps)
     data = Xc.data.astype(np.float64, copy=False)
     if data.size == 0 or not np.all(np.isfinite(data)) or float(np.min(data)) < 0.0:
         return None, {"verified": False, "reason": "non_finite_or_negative"}
+    if dt == np.float64 and np.array_equal(data, data.astype(np.float32).astype(np.float64)):
+        dt = np.dtype(np.float32)
+    eps = float(np.finfo(dt).eps) if np.issubdtype(dt, np.floating) else float(np.finfo(np.float64).eps)
 
     N = Xc.shape[0]
     indptr = Xc.indptr

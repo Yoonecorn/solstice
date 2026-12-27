@@ -10,10 +10,10 @@ Domains are cut on smooth fields, which blur whatever is only a few cells wide. 
 Everything is weighed as evidence in nats. Shallow cells are noisier: depth_law() measures how signal and noise of a cell follow its depth, and
 depth_scales() gives all cells noise of the same size. After whitening with the covariance of the noise a cell with the profile of domain k is
 X_i ~ N(s_i m_k, I). The cells of a domain need not be alike: a stroma is a mixture of cells that elsewhere form domains of their own. So a cell of
-domain k has the profile of domain j with chance P_kj, learned from the cells inside k (all contacts in k). A cell surrounded by its own domain gains
-NEIGHBOURS nats (one per contact in the plane). A member of a new structure is compared with the profile of the OTHER members, and no cell counts for
-more than the strangest cell would in the farthest domain, so one or two odd cells are no evidence. What chance produces is measured on the same
-tissue while the cells of each domain trade places.
+domain k has the profile of domain j with chance P_kj, learned from the cells inside k (all contacts in k). How much a neighbourhood that is all of one
+domain says for a cell being of it too is measured on the tissue (_Contacts.likely_pull). A member of a new structure is compared with the profile of the OTHER
+members, and no cell counts for more than the strangest cell would in the farthest domain, so one or two odd cells are no evidence. What chance produces is
+measured on the same tissue while the cells of each domain trade places.
 
 The programs in which domains differ do not contain what only a small structure expresses. local_programs() adds the directions in
 which neighbours still agree after the domain means are taken out, if they agree more than when cells trade places.
@@ -29,13 +29,13 @@ from scipy.stats import chi2
 from .consensus import FINER, FINEST, ROUNDS, _softmax
 from .solver import again, blocks_of, share_out
 
-NEIGHBOURS = 6.0
 MAPS = len(ROUNDS) * len(FINER)
 SHUFFLES = 8
+SEEDS = 32
 WITNESSES = 5_000
 
 
-def _next_max(seen: list[float]) -> float:
+def next_max(seen: list[float]) -> float:
     """Level that one more draw of the same maximum exceeds with chance 1 % (Gumbel law; mean and spread estimated from 4 or 8 draws)."""
     return float(np.mean(seen) + {4: 7.41, 8: 4.67}[len(seen)] * np.std(seen, ddof=1))
 
@@ -172,7 +172,7 @@ def local_programs(mm, rmm, n_genes: int, G0: sp.csr_matrix, s: np.ndarray, z: n
     for _ in range(2):
         e0 = spectrum(_trade_places(group, rng))[0]
         chance += [float(e0[0]), -float(e0[-1])]
-    V = V[:, e > _next_max(chance)]
+    V = V[:, e > next_max(chance)]
     if V.shape[1] == 0:
         return V, np.zeros((n, 0))
     A = centre(S @ centre(mm(V)))
@@ -182,14 +182,33 @@ def local_programs(mm, rmm, n_genes: int, G0: sp.csr_matrix, s: np.ndarray, z: n
 
 
 class _Contacts:
-    """Symmetric neighbour weights (about 1 per cell in total) and what follows from them."""
+    """Symmetric neighbour weights (about 1 per cell in total) and what follows from them; pull: what they count for together, in nats."""
 
-    def __init__(self, W: sp.csr_matrix):
-        self.n = W.shape[0]
+    def __init__(self, W: sp.csr_matrix, pull: float):
+        self.n, self.pull = W.shape[0], pull
         self.W = (0.5 * (W + W.T)).tocsr()
         self.B = (sp.eye(self.n, format="csr") + (self.W > 0).astype(np.float64)).tocsr()
         self.total = np.asarray(self.W.sum(axis=1)).ravel()
         self.mean = (sp.diags(1.0 / np.asarray(self.B.sum(axis=1)).ravel()) @ self.B).tocsr()
+
+    def likely_pull(self, Z: np.ndarray, s: np.ndarray, z: np.ndarray, K: int, borders: bool) -> float:
+        """
+        What the contacts count for is what makes the values of the cells most likely, given the domains z of their contacts (Z: as programs see cells that they
+        were not made of). It is measured where it is used: a structure has to hold its ground against all contacts; on which side of a border a cell is,
+        only those cells can tell whose contacts contradict each other. What is expected before any cell is seen counts as much as one cell that says so: a nat
+        for every contact.
+        """
+        step = max(1, self.n // 20_000)
+        sub = np.arange(0, self.n, step, dtype=np.int64)
+        H = sp.csr_matrix((np.ones(self.n), (np.arange(self.n), z)), shape=(self.n, K))
+        votes = np.asarray((self.W[sub] @ H).toarray())
+        at = np.flatnonzero(votes.max(axis=1) < votes.sum(axis=1) - 1e-9) if borders else np.arange(len(sub))
+        votes, cost, seen = votes[at], _Cells(Z, s, z, K, self).costs(sub[at]), self.total > 0.0
+        contacts = float(np.median(self.total[seen] ** 2 / np.asarray(self.W.multiply(self.W).sum(axis=1)).ravel()[seen])) if seen.any() else 1.0
+        total = lambda F: float(np.sum(np.logaddexp.reduce(F, axis=1)))  # noqa: E731
+        scale = float(self.n) / max(float(len(sub)), 1.0)
+        unlikely = lambda b: scale * (total(b * votes) - total(b * votes - cost)) + 0.5 * (b / contacts - 1.0) ** 2  # noqa: E731
+        return float(minimize_scalar(unlikely, bounds=(0.0, 2.0 * np.log(self.n * K + 1.0)), method="bounded").x)
 
     def averaged(self, F: np.ndarray, rounds: int) -> np.ndarray:
         return again(self.mean, F, rounds)
@@ -235,7 +254,7 @@ class _Contacts:
         moved = np.zeros(self.n, dtype=bool)
         moved[ix] = True
         lost = np.where(moved[c], 0.5 * lost, lost)
-        return np.bincount(piece, e, n) - NEIGHBOURS * np.bincount(piece[r], lost, n)
+        return np.bincount(piece, e, n) - self.pull * np.bincount(piece[r], lost, n)
 
 
 def _whitener(S: np.ndarray) -> np.ndarray:
@@ -283,7 +302,7 @@ def _mixtures(Z: np.ndarray, s: np.ndarray, z: np.ndarray, m: np.ndarray, t: _Co
             T, change, P = _whitener(0.5 * (S + S.T)), float(np.abs(new - P).max()), new
             if change < 1e-3:
                 break
-        if scattered or not inside.any():
+        if scattered or not inside.any() or not np.isfinite(t.pull):
             break
         r = kinds(Z, s, z)
         i, j, weight = t.rows(pick[inside > 0.0])
@@ -293,7 +312,7 @@ def _mixtures(Z: np.ndarray, s: np.ndarray, z: np.ndarray, m: np.ndarray, t: _Co
         apart = np.stack([np.bincount(own[i], weight * here[i, q] * (1.0 - there[at, q]), K) for q in range(K)], axis=1)
         share = np.clip(np.asarray(H @ r) / np.maximum(seen, 1.0)[:, None], 1e-300, 1.0 - 1e-15)
         together = -seen[:, None] * (share * np.log(share) + (1.0 - share) * np.log1p(-share))
-        piece = (NEIGHBOURS * apart < together) & ~np.eye(K, dtype=bool)
+        piece = (t.pull * apart < together) & ~np.eye(K, dtype=bool)
         if not piece.any():
             break
         P = np.where(piece, 0.0, P)
@@ -412,7 +431,7 @@ def _grow(c: _Cells, t: _Contacts, start: np.ndarray, free: np.ndarray) -> tuple
         r, j, wt = t.rows(near)
         cost = with_it(near)
         pull = np.bincount(r, wt * (q[j] - (c.z[j] == c.z[near[r]]) * (1.0 - q[j])), len(near))
-        new = 1.0 / (1.0 + np.exp(-np.clip(c.own[near] - cost + NEIGHBOURS * pull, -50.0, 50.0)))
+        new = 1.0 / (1.0 + np.exp(-np.clip(c.own[near] - cost + t.pull * pull, -50.0, 50.0)))
         change = float(np.abs(new - q[near]).max(initial=0.0))
         q[ix] = 0.0
         q[near] = new
@@ -447,7 +466,10 @@ def _parts(c: _Cells, groups: np.ndarray, price: float, most: int = 3) -> list[n
 
 
 class _Candidates:
-    """Structures grown from the strongest seeds, and from other starts, best first; a few are kept in hand because the strongest seed is not always the best start."""
+    """
+    Structures grown from the strongest seeds, and from other starts, best first; a few are kept in hand because the strongest seed is not always the best
+    start. Where borders are sharp few seeds can hold their ground against their surroundings; the weaker they are the less, so not all are tried.
+    """
 
     def __init__(self, c: _Cells, t: _Contacts, free: np.ndarray, starts: list[np.ndarray] = (), hand: int = 3):
         self.c, self.t, self.free, self.n = c, t, free, hand
@@ -456,9 +478,9 @@ class _Candidates:
 
     def best(self) -> tuple[float, np.ndarray, np.ndarray]:
         self.hand, self.others = ([g for g in of if self.free[g[2]].all()] for of in (self.hand, self.others))
-        while len(self.hand) < self.n:
+        for _ in range(SEEDS):
             i = int(np.argmax(self.T))
-            if not np.isfinite(self.T[i]):
+            if len(self.hand) >= self.n or not np.isfinite(self.T[i]):
                 break
             start = self.t.around(np.array([i]))
             g = _grow(self.c, self.t, start[self.free[start]], self.free)
@@ -480,14 +502,14 @@ def _extent(c: _Cells, t: _Contacts, cost: np.ndarray, p: np.ndarray | None = No
     at every place, if cells have traded places.
     """
     e = c.own - cost if p is None else (c.own - cost)[p]
-    ix = np.flatnonzero(e > -NEIGHBOURS)
+    ix = np.flatnonzero(e > -t.pull)
     q = np.zeros(t.n)
     q[ix] = (t.mean @ e)[ix] > 0.0
     e = e[ix]
     r, j, wt = t.rows(ix)
     same = c.z[j] == c.z[ix[r]]
     for _ in range(25):
-        new = 1.0 / (1.0 + np.exp(-np.clip(e + NEIGHBOURS * np.bincount(r, wt * (q[j] - same * (1.0 - q[j])), len(ix)), -50.0, 50.0)))
+        new = 1.0 / (1.0 + np.exp(-np.clip(e + t.pull * np.bincount(r, wt * (q[j] - same * (1.0 - q[j])), len(ix)), -50.0, 50.0)))
         change = float(np.abs(new - q[ix]).max(initial=0.0))
         q[ix] = new
         if change < 1e-2:
@@ -561,8 +583,8 @@ class _Border:
         The maps are no independent witnesses: near a border they err together. How much less their word counts than it would if they were is measured: it is
         what makes the values of the cells most likely, given their contacts (Z: as programs see cells that they were not made of).
         """
-        own, said = self._own(Z, s, z), self._said(A)
-        votes = NEIGHBOURS * np.asarray(t.W @ sp.csr_matrix((np.ones(len(z)), (np.arange(len(z)), z)), shape=A.shape).toarray())
+        own, said, self.pull = self._own(Z, s, z), self._said(A), t.likely_pull(Z, s, z, A.shape[1], borders=True)
+        votes = self.pull * np.asarray(t.W @ sp.csr_matrix((np.ones(len(z)), (np.arange(len(z)), z)), shape=A.shape).toarray())
         at = np.flatnonzero(votes.max(axis=1) < votes.sum(axis=1) - 1e-9)      # only cells at borders can tell
         own, said, votes = own[at], said[at], votes[at]
         total = lambda F: float(np.sum(np.logaddexp.reduce(F, axis=1)))  # noqa: E731
@@ -574,7 +596,7 @@ class _Border:
         R, ix = A.copy(), np.arange(len(z))
 
         def some(at: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            Q = _softmax(L[at] + NEIGHBOURS * (t.W[at] @ R))
+            Q = _softmax(L[at] + self.pull * (t.W[at] @ R))
             return Q, np.abs(Q - R[at]).max(axis=1) > 1e-2
 
         for _ in range(sweeps):
@@ -662,7 +684,7 @@ def _dissolve(c: _Cells, t: _Contacts, k: int, small: int | None = None) -> tupl
         R[np.arange(t.n), c.z] = 1.0
         R[ix] = 0.0
         for _ in range(30):
-            P = -Dk + NEIGHBOURS * (Wk @ R)
+            P = -Dk + t.pull * (Wk @ R)
             P -= P.max(axis=1, keepdims=True)
             P = np.exp(P)
             P /= P.sum(axis=1, keepdims=True)
@@ -689,7 +711,7 @@ def _least_supported(c: _Cells, t: _Contacts, first: int, than: float = np.inf) 
     out = np.bincount(z[r], w * (z[r] != z[j]), K)
     D = c.costs()
     D[np.arange(n), z] = np.inf
-    bound = np.bincount(z, D.min(axis=1) - c.own, K) - NEIGHBOURS * out        # neighbours can give back no more than this
+    bound = np.bincount(z, D.min(axis=1) - c.own, K) - t.pull * out        # neighbours can give back no more than this
     best = (than, -1)
     for k in np.argsort(bound[:first], kind="stable"):
         if bound[k] >= best[0]:
@@ -713,7 +735,8 @@ class FineStep:
         strata: sample of every cell; add: a small structure is one domain more unless it leaves nothing of the domain it was in, otherwise it has to replace
         one. What there is is decided on Z_free, where it lies on Z, as apply() has it.
         """
-        self.add, t = add, _Contacts(W)
+        self.add, t = add, _Contacts(W, np.inf)
+        self.pull = t.pull = t.likely_pull(Z_free, s, z, A.shape[1], borders=False)
         c = _Cells(Z, s, z, A.shape[1], t)
         self.first = c.T, c.m, c.P
         z, A = self._structures(Z, Z_free, s, t, z, A, groups, strata)
@@ -764,7 +787,7 @@ class FineStep:
                 turns = [_trade_places(strata * K + z, rng) for _ in range(SHUFFLES)]
                 cand = _Candidates(c, t, free, _parts(c, groups, price))
             if level is None:            # what the best structure of a shuffled tissue is worth, and the price of a profile
-                level = _next_max([max(_Candidates(c.shuffled(p), t, free).best()[0], 0.0) for p in turns]) + price
+                level = next_max([max(_Candidates(c.shuffled(p), t, free).best()[0], 0.0) for p in turns]) + price
             gain, m, core = cand.best()
             if not gain > level:
                 break
@@ -847,7 +870,7 @@ class FineStep:
 
     def apply(self, Z, s, W, z, A) -> np.ndarray:
         """The same steps, with the profiles and levels found by fit()."""
-        t = _Contacts(W) if self.steps else None
+        t = _Contacts(W, self.pull) if self.steps else None
         for step in self.steps:
             z, A = _apply(step, Z, s, t, z, A)
         return z

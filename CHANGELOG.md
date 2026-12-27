@@ -2,6 +2,19 @@
 
 All notable changes to SOLSTICE are documented in this file.
 
+## v0.18.0 (2026-12-26)
+
+### Added & Improved
+- **Second-moment co-expression domains (`src/solstice/moments.py`, `domains.py`, +222 net src LOC):** Adds Fisher-metric quadratic cell-state programs (`sqrt(0.5)` diagonal scaling, smooth radial outlier squash, nonparametric depth stratification) with zero-constant spectral rank selection (trailing-quarter Marchenko-Pastur bulk secant + `ceil(exp(H(e)))`) and a zero-variance degenerate-`eigh` guard for tiny `N = 4..7` / symmetric-state inputs. Unlocks equal-mean co-expression domains (**0.023 -> 0.945** 2-domain exact K = 2, **0.021 -> 0.942** 3-stripe exact K = 3) with **0/40** single- & multi-section co-expression depth nulls.
+- **Data-derived Potts contact pull (`src/solstice/fine.py`, 10 -> 9 open targets):** Retires `NEIGHBOURS = 6.0` (the steepest remaining open constant in v0.17.0) with marginal-likelihood `_Contacts.likely_pull` (Kish effective-contact prior, 20k-subsampled for O(1) memory at 1M+ cells; `SEEDS = 32` swept 0.00000 flat across 16..64). Keeps `consensus.py` (`FINEST, WIDE = 4, 8`), `svg.py`, and `ccc.py` byte-identical to v0.17.0.
+- **Upcast float32 -> float64 count recovery (`src/solstice/canonical.py`):** Adds matrix-wide exact `float32` round-trip precision detection (+ `sum_duplicates()`) in `recover_exact_counts`, curing depth-null false domains when Scanpy `float32` CP10k+log1p matrices are cast to `float64` (`K = 1` on `dlpfc_151509` float64 cast; 100/100 equivalence fuzz with 0 false continuous `float64` recoveries).
+- **Benchmarks, PAS & confidence calibration:** Single-draw Open-15 reaches **0.6715 (0.6865)** fK and **0.6238 (0.6307)** aK (`|dK|` **1.467 -> 1.400**), held-out DLPFC-5 auto-K rises **0.4567 -> 0.4973** med / **0.4712 -> 0.4721** mean (`|dK|` **1.20 -> 1.00**, PAS **0.0100 -> 0.0096**), Allen-18/16 rise (**0.4333/0.3876**, **0.4687/0.4200**) with smoother PAS (**0.0222/0.0189**, **0.0188/0.0142**), Visium-3 holds **0.0106/0.0095** PAS (K = 7.0), `mob19k` PAS drops **0.0171 -> 0.0152**, `au_mixeddom` holds **0.986–0.988** across 180 draws, and `DomainResult.confidence` achieves **0.633 / 0.683** Open-15 and **0.683 / 0.647** DLPFC-5 error-prediction AUROC. Verified by **286 passed** pure-CPU tests, L4 GPU tests, **30/30** exact CPU==L4 GPU parity, **0/15** 5-seed flips, **0/64** detached role-swaps, **0/48** N >= 10k shuffles, and 5/5 clean null classes.
+
+### Honest Tradeoffs
+- Across 39x4 multi-draw thinning, annotated ARI ties v0.17.0 within ~1 SE (thin 0.525 -> 0.521 fK, 0.479 -> 0.479 aK), while 39x4 self-stability shifts 0.818 -> 0.809 fK / 0.824 -> 0.788 aK (`probe5` 0.757/0.738 -> 0.716/0.664; Allen-16 thinning fK improves **0.872 -> 0.893** and Visium-3 uneven-depth improves 3/3).
+- Held-out DLPFC-5 fixed-K shifts 0.530 -> 0.509 (while auto-K improves on median, mean, `|dK|`, and PAS; note v0.15.0 reported filtered-spot DLPFC-5 while >=v0.16.0 reports unfiltered full slides).
+- Second-moment features add modest runtime/RAM on megascale benchmarks: CPU 1M x 5k shifts 186.7 -> 214.6 s & 5,329 -> 5,642 MiB (ARI rises **0.9996 -> 0.9998**), 300k 61.8 -> 69.2 s & 2,727 -> 2,783 MiB, `mob19k` 20.3 -> 21.9 s (1,640 -> 1,629 MiB), `bin01_6k` 9.9/10.0 -> 10.5/14.9 s, and paired Modal L4 1M 241.9/306.4 -> 281.0/388.9 s (8,930 -> 9,310 MiB; paired L4 full-15 improves 505.8 -> **499.1 s**).
+
 ## v0.17.0 (2026-12-26)
 
 ### Added & Improved

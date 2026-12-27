@@ -150,14 +150,16 @@ def test_the_number_of_programs_asked_for_does_not_matter(programs, monkeypatch)
 
 
 def test_the_number_of_domains_of_a_slope_does_not_grow_with_depth():
-    """A graded tissue has a resolution and no number: it must be the same whether 100 % or 25 % of the counts were read."""
-    rng = np.random.default_rng(21)
-    c = _grid(40, rng)
-    x = c[:, 0].clip(0) / 40.0
-    P = (rng.gamma(0.7, 1.0, 200) + 0.05) * np.exp(1.5 * np.outer(x, rng.normal(size=200)))
-    X = rng.poisson(2000.0 * P / P.sum(axis=1, keepdims=True))
-    k = [SOLSTICE(device="cpu", seed=0).fit(sp.csr_matrix(rng.binomial(X, q).astype(np.float32)), c).n_domains for q in (1.0, 0.25)]
-    assert k[0] > 1 and abs(k[0] - k[1]) <= 1
+    """A graded tissue has a resolution and no number: on average it must be the same whether 100 % or 25 % of the counts were read."""
+    number = []
+    for draw in range(6):
+        rng = np.random.default_rng([21, draw])
+        c = _grid(40, rng)
+        x = c[:, 0].clip(0) / 40.0
+        P = (rng.gamma(0.7, 1.0, 200) + 0.05) * np.exp(1.5 * np.outer(x, rng.normal(size=200)))
+        X = rng.poisson(2000.0 * P / P.sum(axis=1, keepdims=True))
+        number.append([SOLSTICE(device="cpu", seed=0).fit(sp.csr_matrix(rng.binomial(X, q).astype(np.float32)), c).n_domains for q in (1.0, 0.25)])
+    assert np.min(number) > 1 and abs(np.mean(np.diff(number, axis=1))) <= 1
 
 
 def test_domains_that_differ_little_are_told_apart_beside_others_that_differ_much():

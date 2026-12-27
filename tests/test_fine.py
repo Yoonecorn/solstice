@@ -4,7 +4,7 @@ import pytest
 import scipy.sparse as sp
 
 from solstice.domains import DomainModel
-from solstice.fine import _best_level, _next_max, depth_law, depth_scales
+from solstice.fine import _best_level, next_max, depth_law, depth_scales
 from solstice.geometry import SpatialComplex
 
 
@@ -114,7 +114,7 @@ def test_depth_law_gives_every_cell_the_same_noise():
 def test_chance_levels():
     rng = np.random.default_rng(1)
     for n in (4, 8):
-        assert 0.007 < np.mean([x[n] > _next_max(list(x[:n])) for x in rng.gumbel(size=(20000, n + 1))]) < 0.013
+        assert 0.007 < np.mean([x[n] > next_max(list(x[:n])) for x in rng.gumbel(size=(20000, n + 1))]) < 0.013
     gain, size = np.array([50.0, 40.0, 5.0, 4.0]), np.array([10.0, 10.0, 3.0, 3.0])
     by_chance = [(np.array([6.0, 5.5, 4.5]), np.array([4.0, 4.0, 4.0]))]
     assert 6.0 < _best_level(gain, size, by_chance) < 40.0          # the two small ones are what chance gives
@@ -509,7 +509,8 @@ def test_pieces_worth_least_cost_bound():
     Z[z == 1, 0] += 6.0
     pocket = np.flatnonzero((gx.ravel() >= 2) & (gx.ravel() <= 6) & (gy.ravel() >= 7) & (gy.ravel() <= 11))
     Z[pocket, 0] += 6.0
-    t = _Contacts(dec.G0.tocsr())
+    t = _Contacts(dec.G0.tocsr(), np.inf)
+    t.pull = t.likely_pull(Z, np.ones(N), z, 2, borders=False)
     cells = _Cells(Z, np.ones(N), z, 2, t)
     cost_new = cells.cost_apart(pocket)
     _, gain = _pieces_worth(cells, t, pocket, cost_new)
@@ -567,7 +568,8 @@ def test_fine_small_niche_apart_loop_blocks_detached_pocket():
     z = np.zeros(N, dtype=np.int64)
     z[pocket_dissolve] = 1
     z[pocket_small] = 2
-    t = _Contacts(dec.G0.tocsr())
+    t = _Contacts(dec.G0.tocsr(), np.inf)
+    t.pull = t.likely_pull(Z, np.ones(N), z, 3, borders=False)
     cells = _Cells(Z, np.ones(N), z, 3, t)
     _, z2 = _dissolve(cells, t, k=1, small=2)
     # Detached dissolved pocket must fall back to background 0, NOT jump across space to disconnected small niche 2!
@@ -713,7 +715,7 @@ def test_border_disconnected_power_of_two_cliques_no_singular_crash():
             for j in range(4):
                 if i != j:
                     A[off + i, off + j] = 1.0
-    tc = _Contacts(sp.csr_matrix(A))
+    tc = _Contacts(sp.csr_matrix(A), 3.0)
     rng = np.random.default_rng(7)
     Z = np.vstack([rng.normal(0.0, 0.2, (4, 3)), rng.normal(2.0, 0.2, (4, 3))])
     z = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int64)
@@ -730,7 +732,7 @@ def test_fine_apply_gone_empty_ix_matches_no_passing_piece():
     gx, gy = np.meshgrid(np.arange(12.0), np.arange(12.0))
     c = np.column_stack([gx.ravel(), gy.ravel()])
     dec = SpatialComplex(c, device="cpu", seed=0)
-    t = _Contacts(dec.G0)
+    t = _Contacts(dec.G0, 6.0)
     n = len(c)
     z0 = np.where(c[:, 0] < 4.0, 0, np.where(c[:, 0] < 8.0, 1, 2))
     Z = np.zeros((n, 3), dtype=np.float64)

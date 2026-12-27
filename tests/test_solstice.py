@@ -1343,7 +1343,7 @@ def test_v073_linalg_error_propagates_probe_default_parity_and_50gene_9x_gradien
 
     dm._programs = _boom
     with pytest.raises(np.linalg.LinAlgError):
-        dm._by_chance(dec10, X10, t10, dm._deal(dec10))
+        dm._by_chance(dec10, X10, np.ones(100), t10, dm._deal(dec10))
 
     for sd in range(3):
         rr = np.random.default_rng(7390 + sd)
@@ -2443,3 +2443,22 @@ def test_maybe_recover_counts_r3_diffuse1umi_visiumhd_linear_and_explicit_zero_c
     assert maybe_recover_counts(Xl_d)[1] is True
     assert maybe_recover_counts(Xl_ez)[1] is True
     assert SOLSTICE(device="cpu", seed=0).fit(Xl_ez, c, n_domains=None).n_domains == 1
+
+
+def test_recover_exact_counts_f32_promoted_to_f64_depth_null():
+    """A float32 CP10k+log1p matrix promoted to float64 still recovers exact counts (K=1), while genuine continuous float64 does not."""
+    from solstice.canonical import maybe_recover_counts
+
+    rng = np.random.default_rng(851232)
+    gx, gy = np.meshgrid(np.arange(40.0), np.arange(40.0))
+    c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (1600, 2))
+    dep = np.where(c[:, 0] >= 20.0, 250.0, 25.0)
+    C = rng.poisson(np.outer(dep, rng.dirichlet(np.ones(120)))).astype(np.float32)
+    X_f32 = sp.csr_matrix(np.log1p(C / np.maximum(C.sum(1, keepdims=True), 1.0) * 1e4).astype(np.float32))
+    X_f64_promoted = X_f32.astype(np.float64)
+    assert maybe_recover_counts(X_f32)[1] is True
+    assert maybe_recover_counts(X_f64_promoted)[1] is True
+    assert SOLSTICE(device="cpu", seed=0).fit(X_f64_promoted, c, n_domains=None).n_domains == 1
+    # Genuine full-precision float64 continuous data must NOT falsely recover as counts
+    X_cont_f64 = np.abs(rng.normal(2.0, 0.5, (1600, 60))).astype(np.float64)
+    assert maybe_recover_counts(X_cont_f64)[1] is False
