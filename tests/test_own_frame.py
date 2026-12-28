@@ -86,3 +86,81 @@ def test_own_frame_and_registration_edge_cases():
     W0 = sp.csr_matrix((8, 8), dtype=np.float64)
     c_ = _Cells(np.ones((8, 2)), np.ones(8), z1, 1, None, np.eye(2), np.zeros((1, 2)), np.eye(1))
     assert np.array_equal(settle(rng.normal(size=(8, 2)), W0, c_), z1)
+
+
+def test_tied_eigenspace_own_frame_exact():
+    """Whitened 2D tissues/clouds, 3D cubes with asymmetric interiors, and exact 6x6x6 cubes stay exact under O(d)."""
+    from solstice.geometry import _own_frame, _tied_intrinsic_frame
+
+    x, X, _ = _layers(11, nx=32, ny=24, genes=60, layers=4)
+    z = x - x.mean(axis=0)
+    w, V = np.linalg.eigh(z.T @ z)
+    x_white = z @ (V / np.sqrt(w)) @ V.T * np.sqrt(len(z))
+    a = SOLSTICE(device="cpu", seed=0).fit(X, x_white, n_domains=4)
+    b = SOLSTICE(device="cpu", seed=0).fit(X, _turned(x_white), n_domains=4)
+    assert np.array_equal(a.domains, b.domains)
+    a_ak = SOLSTICE(device="cpu", seed=0).fit(X, x_white, n_domains=None)
+    b_ak = SOLSTICE(device="cpu", seed=0).fit(X, _turned(x_white), n_domains=None)
+    assert np.array_equal(a_ak.domains, b_ak.domains)
+
+    # 10 random rotations + reflections + non-power-of-two scales on a 500-point whitened 2D cloud
+    rng = np.random.default_rng(17)
+    raw = rng.standard_normal((500, 2))
+    zr = raw - raw.mean(axis=0)
+    wr, Vr = np.linalg.eigh(zr.T @ zr)
+    c_white = zr @ (Vr / np.sqrt(wr)) @ Vr.T * np.sqrt(len(zr))
+    o0, _ = _own_frame(c_white, np.zeros(len(c_white), dtype=int))
+    for i in range(10):
+        ang = np.deg2rad(37.0 if i == 0 else float(rng.uniform(0.0, 360.0)))
+        sc = 100.0 if i == 0 else float(rng.uniform(1.0, 67.0))
+        R2 = np.array([[np.cos(ang), -np.sin(ang)], [np.sin(ang), np.cos(ang)]])
+        c_turn = sc * (c_white @ np.diag([-1.0 if i % 2 == 0 else 1.0, 1.0]) @ R2.T) + rng.uniform(-5000.0, 5000.0, 2)
+        ot, _ = _own_frame(c_turn, np.zeros(len(c_turn), dtype=int))
+        assert np.array_equal(o0, ot)
+
+    # 8-corner 3D cube + asymmetric isotropic interior (96 frames -> must never truncate in input order)
+    corners = np.array([[sx, sy, sz] for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for sz in (-1.0, 1.0)]) * 5.0
+    interior = rng.standard_normal((40, 3)) * 0.5
+    interior[0] += np.array([1.2, 0.4, 0.1])
+    zi = interior - interior.mean(axis=0)
+    wi, Vi = np.linalg.eigh(zi.T @ zi)
+    cube_asym = np.vstack([corners, zi @ (Vi / np.sqrt(wi)) @ Vi.T * np.sqrt(len(zi)) * 0.3])
+    cube_asym -= cube_asym.mean(axis=0)
+    o3, _ = _own_frame(cube_asym, np.zeros(len(cube_asym), dtype=int))
+    for _ in range(10):
+        Q3, _ = np.linalg.qr(rng.standard_normal((3, 3)))
+        c3r = 100.0 * (cube_asym @ Q3.T) + rng.uniform(-500.0, 500.0, 3)
+        o3r, _ = _own_frame(c3r, np.zeros(len(c3r), dtype=int))
+        assert np.array_equal(o3, o3r)
+
+    # Exact 6x6x6 octahedral cubic lattice preserves symmetry under SO(3) (never falsely breaks tie)
+    a6, b6, c6 = np.meshgrid(np.arange(6.0), np.arange(6.0), np.arange(6.0))
+    cb = np.column_stack([a6.ravel(), b6.ravel(), c6.ravel()])
+    cb -= cb.mean(axis=0)
+    Q_cb, _ = np.linalg.qr(rng.standard_normal((3, 3)))
+    cb_rot = cb @ Q_cb.T
+    assert np.array_equal(_tied_intrinsic_frame(cb_rot), cb_rot)
+
+
+def test_isotropic_3d_lattice_rotation_exact():
+    """Distinct-axis 3D lattices (6x8x12) and partially-tied unique-interior 3D lattices stay exact 3D under SO(3)."""
+    from solstice.geometry import _own_frame
+    gx, gy, gz = np.meshgrid(np.arange(6.0), np.arange(8.0), np.arange(12.0))
+    c3 = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+    Q, _ = np.linalg.qr(np.random.default_rng(7).standard_normal((3, 3)))
+    c3_rot = 100.0 * (c3 @ Q.T) + np.array([10.0, -20.0, 30.0])
+    o1, _ = _own_frame(c3, np.zeros(len(c3), int))
+    o2, _ = _own_frame(c3_rot, np.zeros(len(c3), int))
+    assert np.array_equal(o1[np.lexsort(o1.T[::-1])], o2[np.lexsort(o2.T[::-1])])
+    assert SpatialComplex(c3, device="cpu").operator_mode != "serial_section_dec_3d"
+
+    a8, b8, c8 = np.meshgrid(np.arange(6.0), np.arange(8.0), np.arange(8.0))
+    g688 = np.column_stack([a8.ravel(), b8.ravel(), c8.ravel()])
+    g688[0, 1] += 0.35
+    g688[1, 2] -= 0.15
+    z12 = g688[:, 1:] - g688[:, 1:].mean(axis=0)
+    w12, V12 = np.linalg.eigh(z12.T @ z12)
+    g688[:, 1:] = z12 @ (V12 / np.sqrt(w12)) @ V12.T * np.sqrt(len(z12)) * 2.5
+    o8, _ = _own_frame(g688, np.zeros(len(g688), dtype=int))
+    o8r, _ = _own_frame(100.0 * (g688 @ Q.T) + np.array([5.0, -7.0, 9.0]), np.zeros(len(g688), dtype=int))
+    assert np.array_equal(o8, o8r)

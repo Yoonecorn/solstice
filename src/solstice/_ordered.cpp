@@ -354,9 +354,13 @@ static int lloyd(int n, int d, int k, const double* X, double* C, int64_t* previ
         double s = 0.e0, e = 0.e0;
         for (int l = 0; l < d; l++) {
             double v = X[(size_t)i * d + l];
+            if (!std::isfinite(v))
+                return -1;
             s += v * v;
             e = std::max(e, std::fabs(v));
         }
+        if (!std::isfinite(s))
+            return -1;
         norms[i] = s;
         extent[i] = e;
         previous[i] = -1;
@@ -369,9 +373,13 @@ static int lloyd(int n, int d, int k, const double* X, double* C, int64_t* previ
             double sq = 0.;
             for (int h = 0; h < d; h++) {
                 double v = C[(size_t)j * d + h];
+                if (!std::isfinite(v))
+                    return -1;
                 sq += v * v;
                 mag = std::max(mag, std::abs(v));
             }
+            if (!std::isfinite(sq))
+                return -1;
             c2[j] = sq;
         }
         int nactive = 0;

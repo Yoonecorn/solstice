@@ -233,19 +233,34 @@ class Consensus:
         free = Z_free - (weight @ Z_free) / weight.sum()
         for F, U, V, times in zip(t.rounds(Z, weight, ROUNDS), t.rounds(free, weight * half, ROUNDS), t.rounds(free, weight * ~half, ROUNDS), ROUNDS):
             mean = F.mean(axis=0)
-            size = float(np.sqrt(np.mean(np.sum((F - mean) ** 2, axis=1))))
-            W = direction_weights(t, (F - mean) / max(size, 1e-300), times)
-            size = float(np.sqrt(np.mean(np.sum(((F - mean) @ W) ** 2, axis=1))))
-            W = W / size if size > 0.0 else 0.0 * W
-            X = (F - mean) @ W
+            F -= mean
+            size = float(np.sqrt(np.mean(np.sum(F ** 2, axis=1))))
+            W = direction_weights(t, F / max(size, 1e-300), times)
+            X = F @ W
+            del F
+            size = float(np.sqrt(np.mean(np.sum(X ** 2, axis=1))))
+            if size > 0.0:
+                W = W / size
+                X /= size
+            else:
+                W = 0.0 * W
+                X.fill(0.0)
             self.scales.append((mean, W))
             self.maps.append(self._learned(X, finer))
             labels += share_out(lambda m: m.groups(X, t), self.maps[-1])
+            del X
             # The maps of a scale have as much to say as the field of one half of the cells tells about the other half: their squared correlation
-            told, cells = np.where(half[:, None], V, U) @ W, free @ W
-            both, size, all_ = (float(weight @ np.einsum("ij,ij->i", a, b)) for a, b in ((told, cells), (told, told), (cells, cells)))
-            self.say.append(max(both, 0.0) ** 2 / max(size * all_, 1e-300))
-            del X, F, U, V, told, cells
+            both = size_v = all_ = 0.0
+            for b in blocks_of(t.n):
+                told_b = np.where(half[b, None], V[b], U[b]) @ W
+                cells_b = free[b] @ W
+                wb = weight[b]
+                both += float(wb @ np.einsum("ij,ij->i", told_b, cells_b))
+                size_v += float(wb @ np.einsum("ij,ij->i", told_b, told_b))
+                all_ += float(wb @ np.einsum("ij,ij->i", cells_b, cells_b))
+            self.say.append(max(both, 0.0) ** 2 / max(size_v * all_, 1e-300))
+            del U, V
+        del free
         self.say = np.array(self.say) if max(self.say) > 0.0 else np.ones(len(ROUNDS))
         self._agree(labels)
         return self._domains(t, labels)

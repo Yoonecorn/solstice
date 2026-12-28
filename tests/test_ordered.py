@@ -307,3 +307,19 @@ def test_dense_half_precision_before_conversion_to_csr():
     np.testing.assert_array_equal(got.L, reference.L)
     np.testing.assert_array_equal(got.S_csr.data, reference.S_csr.data)
     np.testing.assert_array_equal(got.E_grid, reference.E_grid)
+
+
+def test_ordered_lloyd_nan_returns_none():
+    """Direct _ordered.assign with NaN, Inf, or extreme finite norm overflow returns None cleanly."""
+    from solstice import _cpu
+    if _cpu.native is None:
+        pytest.skip("native extension not built")
+    X = np.array([[0.0, 0.0], [1.0, 0.0], [10.0, 0.0], [11.0, 0.0]], dtype=np.float64)
+    C_nan = np.array([[np.nan, 0.0], [10.0, 0.0]], dtype=np.float64)
+    assert _cpu.native.assign(X, C_nan, 5, False, 0.0) is None
+    X_nan = X.copy(); X_nan[0, 0] = np.nan
+    C_ok = np.array([[0.0, 0.0], [10.0, 0.0]], dtype=np.float64)
+    assert _cpu.native.assign(X_nan, C_ok, 5, False, 0.0) is None
+    X_big = np.full((8, 10), 1e153, dtype=np.float64)
+    C_big = np.full((2, 10), 1e153, dtype=np.float64)
+    assert _cpu.native.assign(X_big, C_big, 5, False, 0.0) is None

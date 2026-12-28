@@ -1011,7 +1011,138 @@ def _block_krylov_svd(
     n_steps: int = 8,
     extra: int = 10,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Largest singular values and vectors by a block Krylov method on the side of the cells; it starts from slow waves over the order of the cells, not from random numbers."""
+    """Largest singular values and vectors by a deterministic block Krylov method on the shorter side of the matrix."""
+    if n_dim > max(2 * g_dim, 16_384) and g_dim > 0:
+        # Column-permutation-invariant, full-conditioning gene-side block-Krylov SVD:
+        # starts from analytically orthonormal DCT-II cell waves (including freq=0 so constant-gene vectors are spanned
+        # and gene permutations are exact), builds the Chebyshev block-Krylov basis on the shorter gene axis with zero
+        # N-row QR calls inside the loop, and finishes with one parallel tall-skinny Householder QR + SVD on at most b columns.
+        def _tsqr(M: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            bs = blocks_of(len(M))
+            if len(bs) <= 1:
+                return np.linalg.qr(M, mode="reduced")
+            qrs = share_out(lambda sl: np.linalg.qr(M[sl], mode="reduced"), bs)
+            Q2, R = np.linalg.qr(np.vstack([r for _, r in qrs]), mode="reduced")
+            Q_out = np.empty((len(M), R.shape[0]), dtype=np.float64)
+            offs = np.cumsum([0] + [r.shape[0] for _, r in qrs])
+            def _mul(i: int) -> None:
+                Q_out[bs[i]] = qrs[i][0] @ Q2[offs[i] : offs[i + 1]]
+            share_out(_mul, list(range(len(bs))))
+            return Q_out, R
+
+        b = max(1, min(k_req + extra, g_dim, n_dim))
+        t_ord = (np.arange(n_dim, dtype=np.float64) + 0.5) / float(max(n_dim, 1))
+        freqs = np.arange(0, b, dtype=np.float64)
+        Omega = np.cos(np.pi * t_ord[:, None] * freqs[None, :])
+        Omega[:, 0] *= np.sqrt(1.0 / n_dim)
+        if b > 1:
+            Omega[:, 1:] *= np.sqrt(2.0 / n_dim)
+        Z0 = rmatmat_fn(Omega)
+        del Omega
+        Q, Rn = np.linalg.qr(Z0, mode="reduced")
+        del Z0
+        dr0 = np.abs(np.diag(Rn))
+        keep0 = dr0 > 1e-15 * max(float(dr0[0]) if len(dr0) > 0 else 1.0, 1e-300)
+        if not np.any(keep0):
+            return (
+                np.zeros((n_dim, k_req), dtype=np.float64),
+                np.zeros(k_req, dtype=np.float64),
+                np.zeros((k_req, g_dim), dtype=np.float64),
+            )
+        Q = Q[:, keep0]
+        Q_start = Q
+        blocks_g: list[np.ndarray] = []
+        images_g: list[np.ndarray] = []
+        z_scale = 0.0
+        for _ in range(max(1, n_steps)):
+            Y = matmat_fn(Q)
+            Z = rmatmat_fn(Y)
+            del Y
+            z_norm = float(np.max(np.linalg.norm(Z, axis=0))) if Z.size else 0.0
+            z_scale = max(z_scale, z_norm)
+            blocks_g.append(Q)
+            images_g.append(Z)
+            if sum(bl.shape[1] for bl in blocks_g) >= min(g_dim, n_dim):
+                break
+            W = Z.copy()
+            for prev in blocks_g + blocks_g:
+                W -= prev @ (prev.T @ W)
+            Q, Rn = np.linalg.qr(W, mode="reduced")
+            del W
+            dr = np.abs(np.diag(Rn))
+            keep = dr > 1e-12 * max(z_scale, float(dr[0]) if len(dr) > 0 else 1.0, 1e-300)
+            if not np.any(keep):
+                break
+            Q = Q[:, keep]
+            # Post-QR re-orthogonalization prevents QR of tiny residuals from amplifying span(blocks_g) roundoff.
+            for prev in blocks_g:
+                Q -= prev @ (prev.T @ Q)
+            Q, Rn2 = np.linalg.qr(Q, mode="reduced")
+            dr2 = np.abs(np.diag(Rn2))
+            keep2 = dr2 > 1e-12 * max(float(dr2[0]) if len(dr2) > 0 else 1.0, 1e-300)
+            if not np.any(keep2):
+                break
+            Q = Q[:, keep2]
+        Q_all = np.hstack(blocks_g)
+        Z_all = np.hstack(images_g)
+        del blocks_g, images_g
+        if Q_all.shape[1] <= b:
+            V_basis = Q_all
+            del Z_all, Q_start
+        else:
+            H = Q_all.T @ Z_all
+            del Z_all
+            H = 0.5 * (H + H.T)
+            ev, evec = np.linalg.eigh(H)
+            ord_e = np.argsort(ev)[::-1][:b]
+            k_chk = min(k_req, len(ord_e))
+            if k_chk > 1 and float(ev[ord_e[k_chk - 1]]) <= 1e-10 * max(float(ev[ord_e[0]]), 1e-300):
+                # Normal equations lose digits when top-k singular values span > 1e5: switch cleanly to
+                # normalized _tsqr subspace iteration (never squaring kappa(A), still bounded to one (N, b) buffer).
+                del Q_all, ev, evec
+                Qp = Q_start
+                for _ in range(max(1, n_steps)):
+                    Yp = matmat_fn(Qp)
+                    Qup, Rup = _tsqr(Yp)
+                    del Yp
+                    dru = np.abs(np.diag(Rup))
+                    ku = dru > 1e-15 * max(float(dru[0]) if len(dru) > 0 else 1.0, 1e-300)
+                    if not np.any(ku):
+                        break
+                    Zp = rmatmat_fn(Qup[:, ku])
+                    del Qup
+                    Qp, Rzp = np.linalg.qr(Zp, mode="reduced")
+                    del Zp
+                    drz = np.abs(np.diag(Rzp))
+                    kz = drz > 1e-15 * max(float(drz[0]) if len(drz) > 0 else 1.0, 1e-300)
+                    if not np.any(kz):
+                        break
+                    Qp = Qp[:, kz]
+                V_basis = Qp
+            else:
+                V_basis = Q_all @ evec[:, ord_e]
+                del Q_all, Q_start
+        Y = matmat_fn(V_basis)
+        Qu, Ru = _tsqr(Y)
+        del Y
+        Ur, s_all, Vt_r = np.linalg.svd(Ru, full_matrices=False)
+        ko = min(k_req, len(s_all))
+        U = Qu @ Ur[:, :ko]
+        del Qu
+        s = s_all[:ko].astype(np.float64)
+        if ko > 0 and s[0] > 0.0:
+            s[s <= 10.0 * float(np.finfo(np.float64).eps) * s[0]] = 0.0
+        Vt = (Vt_r[:ko, :] @ V_basis.T).copy()
+        if ko < k_req:
+            U_pad = np.zeros((n_dim, k_req), dtype=np.float64)
+            s_pad = np.zeros(k_req, dtype=np.float64)
+            Vt_pad = np.zeros((k_req, g_dim), dtype=np.float64)
+            U_pad[:, :ko] = U
+            s_pad[:ko] = s
+            Vt_pad[:ko] = Vt
+            return U_pad, s_pad, Vt_pad
+        return U, s, Vt
+
     b = max(1, min(k_req + extra, max(1, n_dim - 1), g_dim))
     t_ord = (np.arange(n_dim, dtype=np.float64) + 0.5) / float(max(n_dim, 1))
     freqs = np.arange(1, b + 1, dtype=np.float64)

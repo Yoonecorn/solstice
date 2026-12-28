@@ -2462,3 +2462,79 @@ def test_recover_exact_counts_f32_promoted_to_f64_depth_null():
     # Genuine full-precision float64 continuous data must NOT falsely recover as counts
     X_cont_f64 = np.abs(rng.normal(2.0, 0.5, (1600, 60))).astype(np.float64)
     assert maybe_recover_counts(X_cont_f64)[1] is False
+
+
+def test_dual_krylov_subspace_parity_and_g2_edge():
+    """Gene-side dual block-Krylov invokes gene-side path, spans 1_G, preserves cond=1e8, Vt orthonormality, rank-1 zeroing, column-perm invariance, and g=2."""
+    from solstice.domains import _block_krylov_svd
+
+    rng = np.random.default_rng(42)
+    U_f, _ = np.linalg.qr(rng.standard_normal((20_000, 200)))
+    v_const = np.ones(200) / np.sqrt(200.0)
+    V_raw = rng.standard_normal((200, 200))
+    V_raw[:, 0] = v_const
+    V_f, _ = np.linalg.qr(V_raw)
+    s_f = np.concatenate([[100.0], np.linspace(50.0, 1.0, 199)])
+    rmat_calls = []
+    def mm_f(V): return U_f @ (s_f[:, None] * (V_f.T @ V))
+    def rmm_f(W):
+        rmat_calls.append(W.shape)
+        return V_f @ (s_f[:, None] * (U_f.T @ W))
+    _, sf, Vtf = _block_krylov_svd(mm_f, rmm_f, 20_000, 200, 5, n_steps=6, extra=8)
+    assert max(cols for _, cols in rmat_calls) <= 5 + 8
+    assert abs(sf[0] - 100.0) < 1e-10
+    assert abs(float(Vtf[0] @ v_const)) > 1.0 - 1e-10
+
+    U_c, _ = np.linalg.qr(rng.standard_normal((20_000, 24)))
+    V_c, _ = np.linalg.qr(rng.standard_normal((80, 24)))
+    s_c10 = np.geomspace(1.0, 1e-8, 10)
+    _, sc10, Vtc10 = _block_krylov_svd(
+        lambda V: U_c[:, :10] @ (s_c10[:, None] * (V_c[:, :10].T @ V)),
+        lambda W: V_c[:, :10] @ (s_c10[:, None] * (U_c[:, :10].T @ W)),
+        20_000, 80, 10, n_steps=6, extra=8,
+    )
+    assert np.max(np.abs(sc10 - s_c10) / s_c10) < 1e-12
+    assert np.linalg.norm(Vtc10 @ Vtc10.T - np.eye(10), ord=2) < 1e-12
+
+    s_c24 = np.geomspace(1e3, 1e-6, 24)
+    _, sc24, Vtc24 = _block_krylov_svd(
+        lambda V: U_c @ (s_c24[:, None] * (V_c.T @ V)),
+        lambda W: V_c @ (s_c24[:, None] * (U_c.T @ W)),
+        20_000, 80, 16, n_steps=6, extra=8,
+    )
+    assert np.max(np.abs(sc24 - s_c24[:16]) / s_c24[:16]) < 1e-12
+    assert np.linalg.norm(Vtc24 @ Vtc24.T - np.eye(16), ord=2) < 1e-12
+
+    U_fr, _ = np.linalg.qr(rng.standard_normal((20_000, 80)))
+    V_fr, _ = np.linalg.qr(rng.standard_normal((80, 80)))
+    s_fr = np.concatenate([np.geomspace(1.0, 1e-8, 10), np.geomspace(1e-11, 1e-13, 70)])
+    _, sfr, Vtfr = _block_krylov_svd(
+        lambda V: U_fr @ (s_fr[:, None] * (V_fr.T @ V)),
+        lambda W: V_fr @ (s_fr[:, None] * (U_fr.T @ W)),
+        20_000, 80, 10, n_steps=6, extra=8,
+    )
+    assert np.max(np.abs(sfr - s_fr[:10]) / s_fr[:10]) < 1e-12
+    assert np.linalg.norm(Vtfr @ Vtfr.T - np.eye(10), ord=2) < 1e-12
+
+    u1 = rng.standard_normal(16_385); u1 /= np.linalg.norm(u1)
+    v1 = rng.standard_normal(50); v1 /= np.linalg.norm(v1)
+    _, s_r1, _ = _block_krylov_svd(
+        lambda V: np.outer(u1, 7.5 * (v1 @ V)),
+        lambda W: np.outer(v1, 7.5 * (u1 @ W)),
+        16_385, 50, 4, n_steps=6, extra=8,
+    )
+    assert abs(s_r1[0] - 7.5) < 1e-12 and int(np.sum(s_r1 > 1e-9 * s_r1[0])) == 1
+
+    An = rng.standard_normal((20_000, 120))
+    perm = rng.permutation(120)
+    Ap = An[:, perm]
+    Un1, sn1, _ = _block_krylov_svd(lambda V: An @ V, lambda W: An.T @ W, 20_000, 120, 8, n_steps=6, extra=8)
+    Un2, sn2, _ = _block_krylov_svd(lambda V: Ap @ V, lambda W: Ap.T @ W, 20_000, 120, 8, n_steps=6, extra=8)
+    assert float(np.max(np.abs(sn1 - sn2))) < 1e-11
+    assert float(np.linalg.norm(Un1 - Un2 @ (Un2.T @ Un1), ord=2)) < 1e-10
+
+    A2 = rng.standard_normal((20_000, 2))
+    _, s2, _ = _block_krylov_svd(lambda V: A2 @ V, lambda W: A2.T @ W, 20_000, 2, 2, n_steps=4, extra=4)
+    _, s2_ref, _ = np.linalg.svd(A2, full_matrices=False)
+    assert s2.shape == (2,)
+    assert np.max(np.abs(s2 - s2_ref) / s2_ref) < 1e-12

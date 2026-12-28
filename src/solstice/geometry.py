@@ -516,21 +516,115 @@ def _build_single_sample_geometry(raw_c: np.ndarray, device: str, operator: str,
     return edges, elen, star0, star1, measure, boundary, h0, L_omega, lams, op_mode
 
 
+def _tied_intrinsic_frame(pts: np.ndarray) -> np.ndarray:
+    """Canonical orthogonal frame for a centered point cloud with tied second moments via input-frame-free pivoted extremal Gram-Schmidt."""
+    n, d = pts.shape
+    r = float(np.max(np.linalg.norm(pts, axis=1))) if n > 0 else 0.0
+    if r <= 0.0 or d < 2:
+        return pts
+    X = pts / r
+    I = np.eye(d, dtype=np.float64)
+    eps = float(np.finfo(np.float64).eps)
+    tol_r = float(np.sqrt(eps))
+    q_key = 1e-9
+    candidates: list[np.ndarray] = []
+    aborted = False
+
+    def _unique_unit_dirs(rows: np.ndarray, rad_scale: float) -> list[np.ndarray]:
+        # Deduplicate extremal points by rotation-invariant Euclidean distance and use each cluster's
+        # unrounded centroid so basis vectors never inherit input-frame rounding or input-order bias.
+        nrms = np.linalg.norm(rows, axis=1)
+        valid = rows[nrms > 0.0]
+        if len(valid) == 0:
+            return []
+        thr2 = (2.0 * tol_r * max(rad_scale, 1e-12)) ** 2
+        used = np.zeros(len(valid), dtype=bool)
+        dirs: list[np.ndarray] = []
+        for i in range(len(valid)):
+            if used[i]:
+                continue
+            d2 = np.sum((valid - valid[i]) ** 2, axis=1)
+            near = (~used) & (d2 <= thr2)
+            used[near] = True
+            mean_v = valid[near].mean(axis=0)
+            mn = float(np.linalg.norm(mean_v))
+            if mn > 0.0:
+                dirs.append(mean_v / mn)
+                if len(dirs) > 24:
+                    return []
+        return dirs
+
+    def visit(B: list[np.ndarray]) -> None:
+        nonlocal aborted
+        if aborted:
+            return
+        if len(B) == d:
+            candidates.append(X @ np.stack(B, axis=1))
+            return
+        M = I - np.stack(B).T @ np.stack(B) if B else I
+        V = X @ M
+        w = np.einsum("ij,ij->i", V, V)
+        rad = float(w.max())
+        if np.sqrt(rad) <= d * eps:
+            Q = X @ np.stack(B, axis=1) if B else np.empty((n, 0), dtype=np.float64)
+            candidates.append(np.pad(Q, ((0, 0), (0, d - len(B)))))
+            return
+        if len(B) == d - 1:
+            basis = np.array([-B[0][1], B[0][0]], dtype=np.float64) if d == 2 else np.cross(B[0], B[1])
+            nrm = float(np.linalg.norm(basis))
+            if nrm <= 0.0:
+                return
+            basis /= nrm
+            visit(B + [basis])
+            visit(B + [-basis])
+            return
+        equal = w >= rad - tol_r * np.sqrt(rad)
+        dirs = _unique_unit_dirs(V[equal], float(np.sqrt(rad)))
+        if not dirs:
+            aborted = True
+            return
+        for u in dirs:
+            v = M @ u
+            nrm2 = float(np.linalg.norm(v))
+            if nrm2 <= 0.0:
+                continue
+            visit(B + [v / nrm2])
+
+    visit([])
+    if aborted or not candidates:
+        return pts
+    best_key, best_ys = None, []
+    for Y in candidates:
+        Q = np.rint(Y / q_key) * q_key
+        Q[Q == 0.0] = 0.0
+        key = Q[np.lexsort(Q.T[::-1])].astype(">f8").tobytes()
+        if best_key is None or key > best_key:
+            best_key, best_ys = key, [Y]
+        elif key == best_key:
+            if not any(float(np.max(np.abs(Y - prev))) <= 1e-7 for prev in best_ys):
+                best_ys.append(Y)
+    if len(best_ys) != 1:
+        return pts
+    return best_ys[0] * r
+
+
 def _own_frame(x: np.ndarray, section: np.ndarray) -> tuple[np.ndarray, float]:
     """
     The cells in a frame of the tissue's own, and its unit of length. However a section lay under the microscope, turned, as its mirror image or measured in other units, the same
-    numbers come out: its longest direction is the first axis, every axis points to the side on which cells lie farther out, the unit is about the distance between cells, and places
-    are rounded to a millionth of that. Directions that cannot be told apart, as those of a perfect square, stay as they are; in a stack of sections z stays z.
+    numbers come out: its longest direction is the first axis (or pivoted extremal directions when second moments tie), every axis points to the side on which cells lie farther out,
+    the unit is about the distance between cells, and places are rounded to a millionth of that. In a stack of serial sections z stays z.
     """
     own, units = np.empty_like(x), []
     for s in range(int(section.max()) + 1):
         here = np.flatnonzero(section == s)
         here = here[canonical_cell_order(x[here])]                                          # sums run over the cells as they are sorted: whatever order they come in, not a bit changes
         c = x[here] - x[here].mean(axis=0)
-        d = 2 if x.shape[1] == 3 and len(np.unique(x[here, 2])) <= len(c) // 4 else x.shape[1]
+        d = 2 if x.shape[1] == 3 and _detect_serial_sections_3d(x[here], _site_scales(x[here])[0]) is not None else x.shape[1]
         size, V = np.linalg.eigh(c[:, :d].T @ c[:, :d])
-        if np.all(np.diff(size) > 1e-7 * size[-1]):
+        if np.all(np.diff(size) > 1e-7 * max(float(size[-1]), 1e-300)):
             c[:, :d] = c[:, :d] @ (V * np.sign(V[np.abs(V).argmax(axis=0), np.arange(d)]))[:, ::-1]
+        else:
+            c[:, :d] = _tied_intrinsic_frame(c[:, :d])
         r2 = np.sum(c[:, :d] ** 2, axis=1)
         for k in range(c.shape[1]):
             col = c[:, k]
