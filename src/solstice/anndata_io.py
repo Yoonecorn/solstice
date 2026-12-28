@@ -99,6 +99,7 @@ class SOLSTICE:
         X_new: np.ndarray | sp.spmatrix,
         coords_new: np.ndarray,
         samples_new: np.ndarray | None = None,
+        center_samples: bool = False,
     ) -> DomainResult:
         if self.domain_model_ is None or not self.domain_model_.fitted:
             raise RuntimeError("Call fit() before transform().")
@@ -108,7 +109,7 @@ class SOLSTICE:
             SpatialComplex(c_arr, device=self.device, operator=self.operator, samples=samples_new, seed=self.seed)
             if len(c_arr) >= min_pts else None
         )
-        return self.domain_model_.transform(dec_new, X_new, center_samples=samples_new is not None)
+        return self.domain_model_.transform(dec_new, X_new, center_samples=center_samples)
 
     def find_svgs(
         self,
@@ -274,6 +275,7 @@ class SOLSTICE:
         spatial_key: str = "spatial",
         sample_key: str | None = None,
         fill_missing_genes: bool = False,
+        center_samples: bool = False,
     ):
         """Exact zero-drift out-of-sample projection onto a new AnnData slide using persisted fit normalization."""
         if self.gene_names_ is None:
@@ -342,7 +344,7 @@ class SOLSTICE:
             X = _normalize_cp10k_log1p(X)
 
         coords = np.asarray(adata_new.obsm[spatial_key], dtype=np.float64)
-        res = self.transform(X, coords, samples_new=samples_new)
+        res = self.transform(X, coords, samples_new=samples_new, center_samples=center_samples)
         adata_new.obs["solstice_domain"] = pd.Categorical(res.domains.astype(str))
         adata_new.obs["solstice_niche_score"] = res.niche_score.astype(np.float32)
         adata_new.obs["solstice_domain_confidence"] = res.confidence.astype(np.float32)

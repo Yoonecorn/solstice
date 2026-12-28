@@ -35,7 +35,7 @@ from .canonical import (
 )
 from .consensus import FINEST, ROUNDS, WIDE, Consensus, Neighbourhood
 from .depth import DepthCurves
-from .sections import section_efficiencies
+from .sections import _section_efficiencies_with_regime
 from .geometry import SpatialComplex
 from .fine import FineStep, agreement, contrasts, depth_law, depth_scales, local_programs, next_max
 from .moments import Products
@@ -1655,11 +1655,11 @@ class DomainModel:
             if use_count_model:
                 total = np.asarray(X.sum(axis=1), dtype=np.float64).ravel()
         # Sections fitted together differ in tissue and in chemistry; only the chemistry is taken out (see sections.py).
-        log_eff = None
+        log_eff, disjoint_bio = None, False
         if use_count_model and dec.n_samples > 1:
-            log_eff = section_efficiencies(X, dec.place, dec.sample_indices)
+            log_eff, disjoint_bio = _section_efficiencies_with_regime(X, dec.place, dec.sample_indices)
         self._section_log_eff = log_eff
-        self._section_names = np.asarray(dec.sample_names) if log_eff is not None else None
+        self._section_names = np.asarray(dec.sample_names) if dec.n_samples > 1 else None
         self._section_origin = None
         X_csr = X_csc = None
         for what in ("pg", "ag", "L_med", "L_grid", "E_grid"):
@@ -1685,9 +1685,27 @@ class DomainModel:
         w_even, var_even = self._w_even, self._var_even
         t = Neighbourhood(dec.G0, dec.place)
         V, A, sample_mu = self._programs(dec, X_work, mu, keep_sp, w_g, t, X_csc=X_csc, X_csr=X_csr)
+        disjoint_sec = False
         if log_eff is not None:
             # Programs are learned inside sections; their levels are compared between sections on one common origin.
-            self._section_origin = np.bincount(dec.sample_codes, minlength=dec.n_samples) @ sample_mu / N
+            sec_cnt = np.bincount(dec.sample_codes, minlength=dec.n_samples).astype(np.float64)
+            self._section_origin = (sec_cnt @ sample_mu) / N
+            if disjoint_bio and dec.n_samples > 1:
+                # Pairwise DESeq-anchored BIC selected sparse biological divergence H_bio over global chemistry H_chem:
+                # append orthonormalized between-section axes into V so Z / Z_free carry the disjoint section signal.
+                diff_mu = (sample_mu - self._section_origin[None, :]) * np.sqrt(sec_cnt / N)[:, None]
+                _, s_bet, Vt_bet = np.linalg.svd(diff_mu, full_matrices=False)
+                if len(s_bet) > 0 and float(s_bet[0]) > 1e-12:
+                    disjoint_sec = True
+                    B_sec = Vt_bet[s_bet > 1e-6 * float(s_bet[0])].T
+                    B_orth = B_sec - V @ (V.T @ B_sec)
+                    Qb, Rb = np.linalg.qr(B_orth, mode="reduced")
+                    kb = np.abs(np.diag(Rb)) > 1e-8
+                    if np.any(kb):
+                        Qb = Qb[:, kb]
+                        V = np.hstack([V, Qb])
+                        # Zero preimages for added axes so leave-one-fold-out preserves them identically
+                        A = np.hstack([A, np.zeros((N, Qb.shape[1]), dtype=np.float64)])
             sample_mu = np.repeat(self._section_origin[None], dec.n_samples, axis=0)
         s_exp = np.sqrt(total / X_work.L_med) if use_count_model else None
         fold = self._deal(dec)
@@ -1765,7 +1783,7 @@ class DomainModel:
             domains = cut(int(n_domains))
         else:
             varied = float(np.sum((Z - Z.mean(axis=0)) ** 2)) > 1e-12 * max(Z.size, 1)
-            self.cv_pval_ = self._by_chance(dec, X_work, total, t, fold, X_csc=X_csc, X_csr=X_csr) if varied and dec.E > 0 else 1.0
+            self.cv_pval_ = self._by_chance(dec, X_work, total, t, fold, X_csc=X_csc, X_csr=X_csr, disjoint_sections=disjoint_sec) if varied and dec.E > 0 else 1.0
             k_sel = 1
             if self.cv_pval_ < _NULL_ALPHA:
                 k_sel, self.count_info_ = count(np.arange(N))
@@ -1858,16 +1876,29 @@ class DomainModel:
         self._sample_mu = sample_mu if dec.n_samples > 1 else None
         self._rms = None
         self.fitted = True
-        res = self._result(dec, t, Z, s_exp, domains, k_best, self._share.max(axis=1), self._groups, total <= 0.0 if use_count_model else np.zeros(N, dtype=bool))
+        probs_final = self._remap_probs(getattr(self.fine, "probs_", None), k_best)
+        conf_final = probs_final[np.arange(N), domains] if probs_final is not None else self._share.max(axis=1)
+        res = self._result(dec, t, Z, s_exp, domains, k_best, conf_final, self._groups, total <= 0.0 if use_count_model else np.zeros(N, dtype=bool), probs=probs_final)
         for item in self.fine.found:
             item["cells"] = np.sort(order[item["cells"]])
         if self.hot_:
             self.hot_["places"] = [int(order[p]) for p in self.hot_["places"]]
         return self._in_input_order(res, given, order)
 
+    def _remap_probs(self, probs_raw: np.ndarray | None, k_best: int) -> np.ndarray | None:
+        """Remap post-FineStep posterior probabilities from raw FineStep labels onto canonical 0..k_best-1 labels."""
+        if probs_raw is None or self._number is None or probs_raw.shape[1] != len(self._number):
+            return None
+        out = np.zeros((probs_raw.shape[0], k_best), dtype=np.float64)
+        for old_id, new_id in enumerate(self._number):
+            if 0 <= int(new_id) < k_best:
+                out[:, int(new_id)] += probs_raw[:, old_id]
+        rs = out.sum(axis=1, keepdims=True)
+        return np.where(rs > 1e-300, out / np.maximum(rs, 1e-300), 1.0 / max(k_best, 1))
+
     def _result(
         self, dec: SpatialComplex | None, t: Neighbourhood, Z: np.ndarray, s_exp: np.ndarray | None, domains: np.ndarray, n_domains: int, confidence: np.ndarray,
-        groups: sp.csr_matrix | None, empty: np.ndarray,
+        groups: sp.csr_matrix | None, empty: np.ndarray, probs: np.ndarray | None = None,
     ) -> DomainResult:
         """The domains together with what fit() and transform() show of the field they come from."""
         Z = Z[:, self._shown]
@@ -1880,9 +1911,28 @@ class DomainModel:
         if groups is not None and len(integrity):
             of = groups.indices.reshape(len(Z), -1)
             integrity = np.concatenate([np.mean(of[dec.edges[b, 0]] == of[dec.edges[b, 1]], axis=1) for b in blocks_of(dec.E)])
+        if probs is not None and len(integrity):
+            # Combine pre-FineStep consensus agreement with post-FineStep posterior co-membership so borders of
+            # rescued niches and shifted boundaries drop cleanly near 0.
+            p_agree = np.concatenate([np.sum(probs[dec.edges[b, 0]] * probs[dec.edges[b, 1]], axis=1) for b in blocks_of(dec.E)])
+            integrity = np.minimum(integrity, p_agree)
+        # Local leave-self-out 2-hop L1 neighborhood standardization of niche_score (O(E) sparse matvec, robust to
+        # adjacent outlier pairs) so tight-domain outliers are never inverted below diffuse-region normals.
+        dev = np.linalg.norm(Z - near, axis=1)
+        glob_scale = float(np.mean(dev)) if len(dev) else 1.0
+        if dec is not None and dec.E > 0:
+            g1 = np.asarray(dec.G0 @ dev).ravel()
+            g2 = np.asarray(dec.G0 @ g1).ravel()
+            d_self = np.asarray(dec.G0.multiply(dec.G0.T).sum(axis=1)).ravel()
+            g2_lso = np.where(d_self < 0.999, (g2 - d_self * dev) / np.maximum(1.0 - d_self, 1e-12), g1)
+            w_deg = np.asarray(dec.G0.sum(axis=1)).ravel()
+            loc_sc = np.where(w_deg > 1e-12, np.maximum(np.where(g2_lso > 0.0, g2_lso, g1), 0.0), glob_scale)
+            niche_score = dev / np.maximum(loc_sc, max(1e-6 * glob_scale, 1e-12))
+        else:
+            niche_score = dev / max(glob_scale, 1e-12)
         lag1 = 0.0 if dec is None else float(np.sum(Z * (dec.G0 @ Z)) / max(np.sum(Z ** 2), 1e-12))
         return DomainResult(
-            domains=domains, embedding_bv=sharp, embedding_h1=near, edge_integrity=integrity, niche_score=np.linalg.norm(Z - wide, axis=1), confidence=confidence,
+            domains=domains, embedding_bv=sharp, embedding_h1=near, edge_integrity=integrity, niche_score=niche_score, confidence=confidence,
             n_domains=n_domains, n_spatial_genes=int(np.sum(self.keep_sp)), lag1_coherence=lag1,
         )
 
@@ -1973,16 +2023,18 @@ class DomainModel:
         dec_new: SpatialComplex | None = None,
         origin: np.ndarray | None = None,
         weighted: bool = False,
+        center_unseen: bool = False,
     ) -> np.ndarray:
-        """Project on a basis of the fit, times the gene weights unless it is `weighted` already. With dec_new every section is centred on its own
-        mean, except that sections of the fit keep their level relative to `origin` when one is given."""
+        """Project on a basis of the fit, times the gene weights unless it is `weighted` already. Known training sections keep their learned
+        efficiencies/origins; unseen query slides project against frozen reference parameters unless `center_unseen=True`."""
         mu_k = self.mu[self.keep_sp]
         WV = V_basis if weighted else self.w_g[self.keep_sp, None] * V_basis
+        seen = self._sections_of_fit(dec_new) if dec_new is not None else None
         bpg_fit = getattr(self, "_binary_model_pg", None)
         bag_fit = getattr(self, "_binary_model_ag", None)
         bbg_fit = getattr(self, "_binary_model_bg", None)
         if bpg_fit is not None:
-            if dec_new is not None:
+            if dec_new is not None and center_unseen:
                 X_bm = _BinaryCloglogMatrix(X_new, dec_new.sample_indices, p_g_fixed=None, dec=dec_new)
                 proj = X_bm.matmat_k(WV, self.keep_sp, row_idx=None)
                 for idx_s in dec_new.sample_indices:
@@ -1994,11 +2046,26 @@ class DomainModel:
             return proj - mu_k @ WV
         pg_fit = getattr(self, "_count_model_pg", None)
         if pg_fit is not None:
-            if dec_new is not None:
-                seen = self._sections_of_fit(dec_new)
-                X_nb = _NullCenteredLog1pMatrix(X_new, dec_new.sample_indices, dec=dec_new) if np.any(seen < 0) else None
-                proj = np.zeros((X_new.shape[0], WV.shape[1])) if X_nb is None else X_nb.matmat_k(WV, self.keep_sp, row_idx=None)
-                if np.any(seen >= 0):
+            has_known = seen is not None and bool(np.any(seen >= 0))
+            if dec_new is not None and (has_known or center_unseen):
+                proj = np.zeros((X_new.shape[0], WV.shape[1]), dtype=np.float64)
+                if np.any(seen < 0):
+                    if center_unseen:
+                        X_nb = _NullCenteredLog1pMatrix(X_new, dec_new.sample_indices, dec=dec_new)
+                        proj = X_nb.matmat_k(WV, self.keep_sp, row_idx=None)
+                    else:
+                        u_rows = np.flatnonzero(seen[dec_new.sample_codes] < 0)
+                        X_u = _NullCenteredLog1pMatrix(
+                            X_new.tocsr()[u_rows] if sp.issparse(X_new) else np.asarray(X_new)[u_rows],
+                            [np.arange(len(u_rows), dtype=np.int64)],
+                            p_g_fixed=pg_fit,
+                            alpha_g_fixed=getattr(self, "_count_model_ag", None),
+                            L_med_fixed=getattr(self, "_count_model_L_med", None),
+                            L_grid_fixed=getattr(self, "_count_model_L_grid", None),
+                            E_grid_fixed=getattr(self, "_count_model_E_grid", None),
+                        )
+                        proj[u_rows] = X_u.matmat_k(WV, self.keep_sp, row_idx=None) - (mu_k @ WV)[None, :]
+                if has_known:
                     code = seen[dec_new.sample_codes]
                     rows = np.flatnonzero(code >= 0)
                     X_fit = _NullCenteredLog1pMatrix(
@@ -2014,8 +2081,13 @@ class DomainModel:
                     )
                     proj[rows] = X_fit.matmat_k(WV, self.keep_sp, row_idx=None)
                 for s_i, idx_s in enumerate(dec_new.sample_indices):
-                    keep_level = origin is not None and seen[s_i] >= 0
-                    proj[idx_s] -= (origin @ WV)[None, :] if keep_level else proj[idx_s].mean(axis=0, keepdims=True)
+                    if seen[s_i] >= 0:
+                        if origin is not None:
+                            proj[idx_s] -= (origin @ WV)[None, :]
+                        else:
+                            proj[idx_s] -= (mu_k @ WV)[None, :]
+                    elif center_unseen:
+                        proj[idx_s] -= proj[idx_s].mean(axis=0, keepdims=True)
                 return proj
             s_idx = [np.arange(X_new.shape[0], dtype=np.int64)]
             X_nb = _NullCenteredLog1pMatrix(
@@ -2029,21 +2101,23 @@ class DomainModel:
             )
             proj = X_nb.matmat_k(WV, self.keep_sp, row_idx=None)
             return proj - mu_k @ WV
-        if dec_new is not None:
-            if sp.issparse(X_new):
-                Xk = X_new.tocsc()[:, self.keep_sp]
-                proj = np.asarray(Xk @ WV, dtype=np.float64)
-            else:
-                Xk = np.asarray(X_new, dtype=np.float64)[:, self.keep_sp]
-                proj = Xk @ WV
-            for idx_s in dec_new.sample_indices:
-                proj[idx_s] -= proj[idx_s].mean(axis=0, keepdims=True)
-            return proj
         if sp.issparse(X_new):
             Xk = X_new.tocsc()[:, self.keep_sp]
-            return np.asarray(Xk @ WV, dtype=np.float64) - mu_k @ WV
-        Xk = np.asarray(X_new, dtype=np.float64)[:, self.keep_sp]
-        return (Xk - mu_k) @ WV
+            proj = np.asarray(Xk @ WV, dtype=np.float64)
+        else:
+            Xk = np.asarray(X_new, dtype=np.float64)[:, self.keep_sp]
+            proj = Xk @ WV
+        if dec_new is not None:
+            smu = getattr(self, "_sample_mu", None)
+            for s_i, idx_s in enumerate(dec_new.sample_indices):
+                if seen is not None and seen[s_i] >= 0 and smu is not None and int(seen[s_i]) < len(smu):
+                    proj[idx_s] -= (smu[int(seen[s_i])] @ WV)[None, :]
+                elif center_unseen:
+                    proj[idx_s] -= proj[idx_s].mean(axis=0, keepdims=True)
+                else:
+                    proj[idx_s] -= (mu_k @ WV)[None, :]
+            return proj
+        return proj - mu_k @ WV
 
     def _sections_of_fit(self, dec_new: SpatialComplex) -> np.ndarray:
         """Which section of a joint fit every new section is, by name; -1 for a section the fit has not seen."""
@@ -2054,7 +2128,7 @@ class DomainModel:
         return np.array([at.get(str(n), -1) for n in dec_new.sample_names], dtype=np.int64)
 
 
-    def _by_chance(self, dec: SpatialComplex, X, depth: np.ndarray, t: Neighbourhood, fold: np.ndarray, X_csc=None, X_csr=None) -> float:
+    def _by_chance(self, dec: SpatialComplex, X, depth: np.ndarray, t: Neighbourhood, fold: np.ndarray, X_csc=None, X_csr=None, disjoint_sections: bool = False) -> float:
         """
         The chance that cells which have nothing to do with their neighbours look as much as if they had.
 
@@ -2106,7 +2180,9 @@ class DomainModel:
                     np.add.at(value, (np.repeat(code[r], np.diff(A.indptr)), A.indices), A.data)
                 return value
             sums = sum(share_out(totals, blocks_of(N)))
-            profile, overall = sums / np.maximum(np.asarray(H @ total), 1e-300)[:, None], np.maximum(sums.sum(axis=0) / max(float(total.sum()), 1e-300), 1e-300)
+            overall = np.maximum(sums.sum(axis=0) / max(float(total.sum()), 1e-300), 1e-300)
+            profile = np.broadcast_to(overall[None, :], sums.shape).copy() if disjoint_sections else (sums / np.maximum(np.asarray(H @ total), 1e-300)[:, None])
+            H_null = sp.csr_matrix((np.ones(N), (np.zeros(N, dtype=np.int64), np.arange(N))), shape=(1, N)) if disjoint_sections else H
         between, halves, least, asked = _BetweenPlaceBinary(X, dec) if binary else None, [], 1.0, 2 * 2 * len(ROUNDS)
         for seen in (fold % 2 == 0, fold % 2 == 1):
             ix = np.flatnonzero(seen)
@@ -2126,6 +2202,17 @@ class DomainModel:
                 raise
             halves.append((seen, values, mu, keep, self._w_even))
             V = self._programs(dec, values, mu, keep, w, t, X_csc=X_csc, X_csr=X_csr, seen=seen, n_steps=3)[0]
+            if counts and disjoint_sections:
+                # Add seen-half between-section contrast so disjoint homogeneous sections are scored out-of-fold
+                s_seen = np.zeros((dec.n_samples, X.shape[1]), dtype=np.float64)
+                ix_s = np.flatnonzero(seen)
+                A_s = X.counts(slice(0, N))[ix_s]
+                np.add.at(s_seen, (np.repeat(code[ix_s], np.diff(A_s.indptr)), A_s.indices), A_s.data)
+                p_s = s_seen / np.maximum(np.bincount(code[ix_s], total[ix_s], dec.n_samples), 1e-300)[:, None]
+                d_s = ((p_s - overall[None, :])[:, keep]) / np.sqrt(np.maximum(overall[keep], 1e-300))[None, :]
+                _, sb, Vtb = np.linalg.svd(d_s, full_matrices=False)
+                if len(sb) > 0 and float(sb[0]) > 1e-12:
+                    V = np.hstack([V, Vtb[0:1].T])
             size = np.ones(N)
             if counts:
                 B, size = np.zeros((len(mu), V.shape[1])), total
@@ -2143,7 +2230,7 @@ class DomainModel:
                     far = np.einsum("ij,ij->i", Y, Y)
                     Y /= np.sqrt(far + max(float(np.median(far)), 1e-300))[:, None]
                     Y -= level(Y, 1.0 - seen)
-            least = min(least, chance(Y, size, seen))
+            least = min(least, chance(Y, size, seen, groups=H_null if (counts and disjoint_sections) else H))
             if asked * least < _NULL_ALPHA:
                 return asked * least
         for seen, values, mu, keep, w in halves:
@@ -2195,18 +2282,22 @@ class DomainModel:
             z[cells] = most
         return z
 
-    def _final_domains(self, share: np.ndarray, project, total: np.ndarray, dec: SpatialComplex | None, t: Neighbourhood | None) -> np.ndarray:
+    def _final_domains(self, share: np.ndarray, project, total: np.ndarray, dec: SpatialComplex | None, t: Neighbourhood | None, return_probs: bool = False):
         """From what the maps say to the domains of fit(): same steps on the unsmoothed cells, same test of detached pieces, same numbers. total: depth of the cells."""
         domains = share.argmax(axis=1)
         if self.fine.last is None:
-            return self._number[self._from_component(domains, lambda: 0)]
+            out = self._number[self._from_component(domains, lambda: 0)]
+            return (out, None) if return_probs else out
         even, s = depth_scales(self._depth_law, total)
         Z = project(self.V_fine, even)
         if dec is None:
-            return self._number[self.fine.nearest(Z, s)]
+            z_out, probs = self.fine.nearest(Z, s, return_probs=True)
+            out = self._number[z_out]
+            return (out, probs) if return_probs else out
         z = self._from_component(domains, lambda: self.fine.nearest(Z, s, first=True))
-        z = self.fine.apply(Z, s, t.votes, z, _agreement(share, self._dom_ids, z), dec.place)
-        return self._number[self._whole(dec, t, total, z, project, keep=self._fit_exact_k)]
+        z, probs = self.fine.apply(Z, s, t.votes, z, _agreement(share, self._dom_ids, z), dec.place, return_probs=True)
+        out = self._number[self._whole(dec, t, total, z, project, keep=self._fit_exact_k)]
+        return (out, probs) if return_probs else out
 
     def _from_component(self, components: np.ndarray, otherwise) -> np.ndarray:
         """Domain that fit() started from for every branch of the consensus; otherwise() for branches that held no cell in fit()."""
@@ -2233,7 +2324,7 @@ class DomainModel:
         use_count_model = self._count_model_pg is not None
         total = np.asarray(X_new.sum(axis=1), dtype=np.float64).ravel()
         of_genes = lambda V, weighted: self._project_with_basis(  # noqa: E731
-            X_new, V, dec_new=dec_new if center_samples else None, origin=self._section_origin, weighted=weighted)
+            X_new, V, dec_new=dec_new, origin=self._section_origin, weighted=weighted, center_unseen=center_samples)
         genes, Y = int(np.sum(self.keep_sp)), of_genes(self.V_states, True)
 
         def project(V: np.ndarray, even: np.ndarray | None = None, weighted: bool = True) -> np.ndarray:
@@ -2247,12 +2338,17 @@ class DomainModel:
         if dec_new is None:
             t = Neighbourhood(sp.csr_matrix((N_new, N_new)), np.zeros((N_new, 2)))
             share, groups = self.maps.predict(t, Z, s_exp)
-            return self._result(None, t, Z, s_exp, self._final_domains(share, project, total, None, None), self.n_domains, share.max(axis=1), groups, empty)
+            domains, raw_pf = self._final_domains(share, project, total, None, None, return_probs=True)
+            pf = self._remap_probs(raw_pf, self.n_domains)
+            cf = pf[np.arange(N_new), domains] if pf is not None else share.max(axis=1)
+            return self._result(None, t, Z, s_exp, domains, self.n_domains, cf, groups, empty, probs=pf)
 
         t = Neighbourhood(dec_new.G0, dec_new.place)
         share, groups = self.maps.predict(t, Z, s_exp)
-        domains = self._final_domains(share, project, total, dec_new, t)
+        domains, raw_pf = self._final_domains(share, project, total, dec_new, t, return_probs=True)
+        pf = self._remap_probs(raw_pf, self.n_domains)
+        cf = pf[np.arange(N_new), domains] if pf is not None else share.max(axis=1)
         res = self._result(
-            dec_new, t, Z, s_exp, domains, self.n_domains if self._fit_exact_k else int(len(np.unique(domains))), share.max(axis=1), groups, empty,
+            dec_new, t, Z, s_exp, domains, self.n_domains if self._fit_exact_k else int(len(np.unique(domains))), cf, groups, empty, probs=pf,
         )
         return self._in_input_order(res, given, order)

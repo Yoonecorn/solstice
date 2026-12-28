@@ -16,13 +16,40 @@ WEIGHTS = np.r_[0.0, 0.9 ** np.arange(45, -1, -1)]               # histogram of 
 
 
 def like_cells(depth: np.ndarray, sections: list[slice]) -> np.ndarray:
-    """Class of every cell inside its sample: n^(1/4) classes of about equally many cells of like depth; cells of the same depth are in one class."""
+    """Class of every cell inside its sample: refines n^(1/4) quantile classes with equal-width log-scale classes
+    so localized <14% high-capture or high-dispersion patches never pool with low-variance bulk cells."""
     cls = np.empty(len(depth), dtype=np.int64)
     for cells in sections:
-        d = np.round(depth[cells] / max(float(np.abs(depth[cells]).max()), 1e-300), 10)
-        n = len(d)
+        raw = np.asarray(depth[cells], dtype=np.float64)
+        n = len(raw)
+        k_q = int(np.ceil(n ** 0.25))
+        d = np.round(raw / max(float(np.abs(raw).max()), 1e-300), 10)
         less = np.searchsorted(np.sort(d), d)
-        cls[cells] = np.unique(less * int(np.ceil(n ** 0.25)) // n, return_inverse=True)[1].ravel()
+        q_bin = less * k_q // max(n, 1)
+        pos = raw[raw > 0.0]
+        min_stratum = max(2, k_q)
+        if len(pos) >= min_stratum:
+            # Smooth hybrid of quantile and equal-width log-scale classes (single derived scale k_q = ceil(n**0.25))
+            ld = np.log(np.maximum(raw, float(pos.min()) * 0.5))
+            lo, hi = float(ld.min()), float(ld.max())
+            span = hi - lo
+            if span > 1e-12:
+                l_bin = np.clip(np.floor((ld - lo) / span * k_q).astype(np.int64), 0, k_q - 1)
+                comb = q_bin * k_q + l_bin
+                u_c, inv_c, cnt_c = np.unique(comb, return_inverse=True, return_counts=True)
+                if len(u_c) > 1 and int(cnt_c.min()) < min_stratum:
+                    med_c = np.array([float(np.median(ld[inv_c == j])) for j in range(len(u_c))])
+                    big = np.flatnonzero(cnt_c >= min_stratum)
+                    if len(big) > 0:
+                        remap = np.arange(len(u_c), dtype=np.int64)
+                        for j in np.flatnonzero(cnt_c < min_stratum):
+                            remap[j] = int(big[int(np.argmin(np.abs(med_c[big] - med_c[j])))])
+                        inv_c = np.unique(remap[inv_c], return_inverse=True)[1].ravel()
+                cls[cells] = inv_c
+            else:
+                cls[cells] = np.unique(q_bin, return_inverse=True)[1].ravel()
+        else:
+            cls[cells] = np.unique(q_bin, return_inverse=True)[1].ravel()
     return cls
 
 

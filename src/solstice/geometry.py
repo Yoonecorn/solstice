@@ -105,9 +105,16 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     mid = 0.5 * (coords2d[edges[:, 0]] + coords2d[edges[:, 1]])
     dm, _ = tree.query(mid, k=1, workers=-1)
 
-    void_cut = max(1.5 * r_char, 2.2 * h0)
+    # Local adaptive endpoint scale: preserves global void/lumen pruning across dense walls (min endpoint scale)
+    # while keeping diffuse subpopulations (<5% of cells) fully connected at their own local spacing.
+    d_nn1, _ = tree.query(coords2d, k=(2,), workers=-1)
+    h_loc = d_nn1.ravel()
+    void_cut_glob = max(1.5 * r_char, 2.2 * h0)
+    h_min_e = np.minimum(h_loc[edges[:, 0]], h_loc[edges[:, 1]])
+    void_cut_e = np.maximum(void_cut_glob, 2.2 * h_min_e)
+    h_short_e = np.maximum(h0, h_min_e)
     is_gabriel = dm >= 0.48 * elen
-    keep = (elen <= void_cut) & (is_gabriel | (elen <= 1.5 * h0))
+    keep = (elen <= void_cut_e) & (is_gabriel | (elen <= 1.5 * h_short_e))
     edges = edges[keep]
     elen = np.maximum(elen[keep], max(1e-3 * h0, 1e-300))
 
@@ -121,13 +128,17 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     cot = np.clip(dot_uv / np.maximum(cross_uv, max(1e-12 * h0 * h0, 1e-300)), 0.0, 20.0)
     eu, ev = np.minimum(e_tri_u, e_tri_v), np.maximum(e_tri_u, e_tri_v)
     W_cot = sp.csr_matrix((0.5 * cot, (eu, ev)), shape=(N, N))
-    star1 = np.maximum(np.asarray(W_cot[edges[:, 0], edges[:, 1]]).ravel(), 0.05)
+    if len(edges) > 0:
+        star1 = np.maximum(np.asarray(W_cot[edges[:, 0], edges[:, 1]]).ravel(), 0.05)
+    else:
+        star1 = np.empty(0, dtype=np.float64)
 
     tri_area = 0.5 * np.abs((p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1]))
     e_max_tri = np.maximum.reduce([
         np.linalg.norm(p1 - p0, axis=1), np.linalg.norm(p2 - p1, axis=1), np.linalg.norm(p0 - p2, axis=1)
     ])
-    good_tri = e_max_tri <= void_cut
+    t_hmin = np.minimum.reduce([h_loc[simplices[:, 0]], h_loc[simplices[:, 1]], h_loc[simplices[:, 2]]])
+    good_tri = e_max_tri <= np.maximum(void_cut_glob, 2.2 * t_hmin)
     star0 = np.zeros(N, dtype=np.float64)
     if np.any(good_tri):
         ta = tri_area[good_tri] / 3.0
@@ -187,12 +198,17 @@ def _serial_section_dec_3d(coords3d: np.ndarray, uniq_z: np.ndarray, z_inv: np.n
     total_perim_lat = 0.0
     total_area_caps = 0.0
 
+    slice_h0: list[float] = []
+    slice_rchar: list[float] = []
     for s_i in range(n_slices):
         idx_s = np.where(z_inv == s_i)[0]
         c2 = coords3d[idx_s, :2]
         slice_indices.append(idx_s)
         slice_xy.append(c2)
-        e_s, el_s, s0_s, s1_s, area_s, perim_s = _exact_delaunay_2d(c2, h0_xy, r_char_xy)
+        h0_s, _, _, r_char_s = _site_scales(c2)
+        slice_h0.append(h0_s)
+        slice_rchar.append(r_char_s)
+        e_s, el_s, s0_s, s1_s, area_s, perim_s = _exact_delaunay_2d(c2, h0_s, r_char_s)
         dz_s = float(dz_local[s_i])
         star0_2d_all[idx_s] = s0_s
         star0_3d[idx_s] = s0_s * dz_s
@@ -205,9 +221,9 @@ def _serial_section_dec_3d(coords3d: np.ndarray, uniq_z: np.ndarray, z_inv: np.n
         if s_i == 0 or s_i == n_slices - 1:
             total_area_caps += area_s
 
-    # Inter-slice prism edges between adjacent planes (s_i <-> s_i + 1)
-    xy_cut = max(1.5 * r_char_xy, 2.2 * h0_xy)
+    # Inter-slice prism edges between adjacent planes (s_i <-> s_i + 1) using per-slice local scales
     for s_i in range(n_slices - 1):
+        xy_cut = max(1.5 * max(slice_rchar[s_i], slice_rchar[s_i + 1]), 2.2 * max(slice_h0[s_i], slice_h0[s_i + 1]))
         idx_a, idx_b = slice_indices[s_i], slice_indices[s_i + 1]
         xy_a, xy_b = slice_xy[s_i], slice_xy[s_i + 1]
         dz_gap = float(dzs[s_i])
@@ -247,8 +263,48 @@ def _serial_section_dec_3d(coords3d: np.ndarray, uniq_z: np.ndarray, z_inv: np.n
 
 def _exact_delaunay_3d(coords3d: np.ndarray, h0: float, r_char: float):
     """Native 3D Gabriel-pruned Delaunay tetrahedral complex with exact 3D FEM stiffness & volumes, built in canonical order: no sum depends on the order of the cells."""
+    N = coords3d.shape[0]
     order = canonical_cell_order(coords3d)
-    edges, elen, volume, weight, measure, boundary, by_neighbours = _delaunay_3d_in_order(coords3d[order], h0, r_char)
+    c_ord = coords3d[order]
+    # Exact symmetric handling of duplicate 3D coordinates (mirroring 2D unique-site triangulation + expansion)
+    uniq_c, inv_ord, cnt_u = np.unique(c_ord, axis=0, return_inverse=True, return_counts=True)
+    if len(uniq_c) < N and len(uniq_c) >= 5:
+        edges_u, elen_u, star0_u, star1_u, vol_u, surf_u, used_fb = _exact_delaunay_3d(uniq_c, h0, r_char)
+        inv_orig = np.empty(N, dtype=np.int64)
+        inv_orig[order] = inv_ord
+        groups = [[] for _ in range(len(uniq_c))]
+        for idx_i in range(N):
+            groups[int(inv_orig[idx_i])].append(idx_i)
+        d_floor = max(1e-3 * h0, 1e-300)
+        eu_list, ev_list, el_list, s1_list = [], [], [], []
+        for k_e in range(len(edges_u)):
+            ga = groups[int(edges_u[k_e, 0])]
+            gb = groups[int(edges_u[k_e, 1])]
+            w_split = float(star1_u[k_e]) / float(len(ga) * len(gb))
+            el_e = float(elen_u[k_e])
+            for ia in ga:
+                for ib in gb:
+                    eu_list.append(min(ia, ib))
+                    ev_list.append(max(ia, ib))
+                    el_list.append(el_e)
+                    s1_list.append(w_split)
+        for grp in groups:
+            if len(grp) > 1:
+                w_dup = float(h0) / float(len(grp) - 1)
+                for a_i in range(len(grp)):
+                    for b_i in range(a_i + 1, len(grp)):
+                        eu_list.append(min(grp[a_i], grp[b_i]))
+                        ev_list.append(max(grp[a_i], grp[b_i]))
+                        el_list.append(d_floor)
+                        s1_list.append(w_dup)
+        edges_exp = np.column_stack([np.asarray(eu_list, dtype=np.int64), np.asarray(ev_list, dtype=np.int64)])
+        elen_exp = np.asarray(el_list, dtype=np.float64)
+        star1_exp = np.asarray(s1_list, dtype=np.float64)
+        e_ord = np.lexsort((edges_exp[:, 1], edges_exp[:, 0]))
+        edges_exp, elen_exp, star1_exp = edges_exp[e_ord], elen_exp[e_ord], star1_exp[e_ord]
+        star0_exp = star0_u[inv_orig] / cnt_u[inv_orig].astype(np.float64)
+        return edges_exp, elen_exp, star0_exp, star1_exp, vol_u, surf_u, used_fb
+    edges, elen, volume, weight, measure, boundary, by_neighbours = _delaunay_3d_in_order(c_ord, h0, r_char)
     edges = order[edges]
     edges.sort(axis=1)
     mass = np.empty_like(volume)
@@ -279,15 +335,21 @@ def _delaunay_3d_in_order(coords3d: np.ndarray, h0: float, r_char: float):
     tree = cKDTree(coords3d)
     mid = 0.5 * (coords3d[edges[:, 0]] + coords3d[edges[:, 1]])
     dm, _ = tree.query(mid, k=1, workers=-1)
-    void_cut = max(1.5 * r_char, 2.2 * h0)
+    d_nn1, _ = tree.query(coords3d, k=(2,), workers=-1)
+    h_loc = d_nn1.ravel()
+    void_cut_glob = max(1.5 * r_char, 2.2 * h0)
+    h_min_e = np.minimum(h_loc[edges[:, 0]], h_loc[edges[:, 1]])
+    void_cut_e = np.maximum(void_cut_glob, 2.2 * h_min_e)
+    h_short_e = np.maximum(h0, h_min_e)
     is_gabriel = dm >= 0.48 * elen
-    keep = (elen <= void_cut) & (is_gabriel | (elen <= 1.5 * h0))
+    keep = (elen <= void_cut_e) & (is_gabriel | (elen <= 1.5 * h_short_e))
     edges = edges[keep]
     elen = np.maximum(elen[keep], max(1e-3 * h0, 1e-300))
 
     p = [coords3d[simplices[:, k]] for k in range(4)]
     e_max_tet = np.maximum.reduce([np.linalg.norm(p[b] - p[a], axis=1) for a, b, _, _ in pairs])
-    good_tet = e_max_tet <= void_cut
+    t_hmin = np.minimum.reduce([h_loc[simplices[:, k]] for k in range(4)])
+    good_tet = e_max_tet <= np.maximum(void_cut_glob, 2.2 * t_hmin)
     st = simplices[good_tet]
     if len(st) == 0:
         return (*_void_pruned_knn_nd(coords3d, h0, r_char, device="cpu"), True)
@@ -924,6 +986,26 @@ class NyquistGrid:
                         cand_cnt = tot_cnt[keep_t]
                         top_ord = np.argsort(-cand_cnt, kind="mergesort")
                         chosen_keys = cand_keys[top_ord]
+                    # Rescue diffuse-region cells not covered by any >=64-cell tile so 0% of cells are dropped
+                    covered = np.zeros(self.N, dtype=bool)
+                    if len(chosen_keys) > 0:
+                        cs_sort = np.sort(chosen_keys)
+                        for idx_ok, keys in pass_keys:
+                            pos = np.searchsorted(cs_sort, keys)
+                            hit = (pos < len(cs_sort)) & (cs_sort[np.minimum(pos, len(cs_sort) - 1)] == keys)
+                            covered[idx_ok[hit]] = True
+                    if not np.all(covered):
+                        extra_keys = []
+                        for idx_ok, keys in pass_keys:
+                            miss = ~covered[idx_ok]
+                            if np.any(miss):
+                                extra_keys.append(keys[miss])
+                        if extra_keys:
+                            uk_ex = np.unique(np.concatenate(extra_keys))
+                            if len(chosen_keys) > 0:
+                                uk_ex = uk_ex[~np.isin(uk_ex, chosen_keys)]
+                            if len(uk_ex) > 0:
+                                chosen_keys = np.concatenate([chosen_keys, uk_ex])
 
                 # Pass 2: gather cell indices for ALL chosen tiles in O(N log N) via sort-split (streamed in power_spectrum_1d)
                 tile_cells: dict[int, list[np.ndarray]] = {int(k): [] for k in chosen_keys}

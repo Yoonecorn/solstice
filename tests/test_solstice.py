@@ -722,7 +722,7 @@ def test_multi_sample_domain_transform_matches_fit_under_batch_shift():
     # 4. Single-slide model projecting a batch-shifted query slide with samples_new.
     m_one = SOLSTICE(device="cpu", seed=0)
     r_one = m_one.fit(X[:len(c0)], c0, n_domains=2)
-    r_one_shifted = m_one.transform(X[len(c0):], c0, samples_new=np.full(len(c0), "s1"))
+    r_one_shifted = m_one.transform(X[len(c0):], c0, samples_new=np.full(len(c0), "s1"), center_samples=True)
     assert adjusted_rand_score(r_one.domains, r_one_shifted.domains) > 0.99
 
 

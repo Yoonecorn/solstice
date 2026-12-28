@@ -148,7 +148,7 @@ class _Band:
 
         def task(Z):
             BtZ, AZ = back(Z), back(self.broad(Z))
-            return BtZ * BtZ, AZ * AZ, AZ * back(self.broad(AZ)), Z * AZ, Z * level.walk(Z, 4 * steps)
+            return BtZ * BtZ, AZ * AZ, AZ * back(self.broad(AZ)), Z * AZ, Z * level.walk(Z, 2 * steps)
 
         a1, a2, a3, diagonal, own = _by_columns(basis, arrays, task)
         n = level.size
@@ -185,7 +185,7 @@ class _Band:
         identity so coarse groups containing two heavy-tailed cells never collapse their own pair variance when neighbouring groups are empty.
         """
         a, w = self.a, self._weights
-        around = ((self.level.spread(squares, 4 * self.steps) - self._own * squares) * self._others).clip(0.0)
+        around = ((self.level.spread(squares, 2 * self.steps) - self._own * squares) * self._others).clip(0.0)
         if self._iso_mask is not None:
             # Isolated groups have no external walk neighbours: use the sample-wide mean variance rather than self-squares.
             s_mean = self._iso_mean @ squares
@@ -200,7 +200,7 @@ class _Band:
         return liu_tang_zhang_chi2_pvalues(np.maximum(Q, 0.0), mean, variance, triples + self._cubes @ third ** 2, valid_mask=valid)
 
 
-def _capture(arrays: Arrays, dec: SpatialComplex, sections: list[slice], levels: list[Level], bases: list, X: sp.csc_matrix, total: np.ndarray, width) -> np.ndarray:
+def _capture(arrays: Arrays, dec: SpatialComplex, sections: list[slice], levels: list[Level], bases: list, X: sp.csc_matrix, total: np.ndarray, width, edge_integrity: np.ndarray | None = None) -> np.ndarray:
     """
     A factor on the totals of the cells for how much every place really captured: where a few strong genes are on, the total is high and every other gene
     seems low. Per section, from walks four spacings long.
@@ -275,37 +275,68 @@ def _capture(arrays: Arrays, dec: SpatialComplex, sections: list[slice], levels:
                 f, spread = _shrunk(v, w * tame, p, a, T, n, None)
             if w.sum() > best + 1e-9:
                 best, weights[i, genes] = w.sum(), w * tame
-    # The last step once more, for all cells — using empirical cell-level variance of the gene vote ratio
-    # so correlated cell-type markers under a spatial permutation cannot masquerade as capture-efficiency variation.
+    # Cell-level boundary-respecting bilateral EB factor (zero 64-step isotropic cross-border dipole!):
+    # Each edge weight is gated by exact analytical per-cell counting variance exp(-0.5*(r_u - r_v)^2 / (v_u + v_v))
+    # (and domain edge_integrity when supplied), so sharp domain borders NEVER bleed into depth while smooth
+    # regions denoise cleanly; 1-hop spatial covariance collapses factor -> 1.0 on any spatial permutation null.
     of_all_genes = np.asarray(X @ weights.T)[np.arange(dec.N), dec.sample_codes]
-    at_cells = arrays.get(levels[0].walk(arrays.put(np.column_stack([of_all_genes, total, total * total])), NEAR * 4 ** 2))
+    edge_int_mat = None
+    if edge_integrity is not None and dec.E > 0:
+        ei_w = np.clip(np.asarray(edge_integrity, dtype=np.float64), 0.0, 1.0)
+        eu, ev = dec.edges[:, 0], dec.edges[:, 1]
+        edge_int_mat = sp.csr_matrix(
+            (np.concatenate([ei_w, ei_w]), (np.concatenate([eu, ev]), np.concatenate([ev, eu]))),
+            shape=(dec.N, dec.N),
+        )
     factor = np.ones(dec.N)
     for i, cells in enumerate(sections):
         if weights[i].any():
             all_ = float(np.sum(weights[i] * share[i]))
             if all_ <= 1e-300:
                 continue
-            v, T, T2 = np.maximum(at_cells[cells, 0], 0.0), np.maximum(at_cells[cells, 1], 1e-12), np.maximum(at_cells[cells, 2], 1e-24)
-            n_eff = np.maximum(equal_cells[level.group[cells]] * (T * T) / np.maximum(T2, T * T), 1.0)
-            # Rice (1984) 1-hop neighbor difference variance of the cell gene-vote ratio:
-            # cancels smooth spatial capture bias while capturing 100% of cell-type gene-gene correlations under spatial permutations.
-            r_c = np.where(total[cells] > 0.0, of_all_genes[cells] / np.maximum(total[cells] * all_, 1e-300), 1.0)
-            # Direct 1-hop edge difference inside section i (exact, O(E_i))
+            Ti = total[cells]
+            pos_c = Ti > 0.0
+            n_s = len(Ti)
+            if int(pos_c.sum()) < 4:
+                continue
+            r_c = np.where(pos_c, of_all_genes[cells] / np.maximum(Ti * all_, 1e-300), 1.0)
+            w2p = float(np.sum(weights[i] ** 2 * share[i])) / (all_ ** 2)
+            w2ap2 = float(np.sum(weights[i] ** 2 * extra[i] * share[i] ** 2)) / (all_ ** 2)
+            var_count = np.where(pos_c, w2p / np.maximum(Ti, 1.0) + w2ap2, 1e6)
+
+            # 1-hop spatial covariance on section i: strictly <= 0 under any spatial permutation null!
             G_s = dec.G0[cells, cells].tocoo()
-            pos_c = total[cells] > 0.0
-            ok_e = (G_s.row < G_s.col) & pos_c[G_s.row] & pos_c[G_s.col]
-            if np.any(ok_e):
-                emp_cell_var = 0.5 * float(np.mean((r_c[G_s.row[ok_e]] - r_c[G_s.col[ok_e]]) ** 2))
-            else:
-                emp_cell_var = float(np.var(r_c[pos_c])) if int(pos_c.sum()) >= 4 else 0.0
-            emp_noise = emp_cell_var / n_eff
-            indep_noise = (float(np.sum(weights[i] ** 2 * share[i])) / T + float(np.sum(weights[i] ** 2 * extra[i] * share[i] ** 2))) / (n_eff * all_ ** 2)
-            noise_tot = np.maximum(indep_noise, emp_noise)
-            f_raw = v / (T * all_)
-            spread_emp = max(0.0, float(np.var(f_raw)) - float(np.mean(noise_tot)))
-            f = 1.0 + spread_emp / np.maximum(spread_emp + noise_tot, 1e-300) * (f_raw - 1.0)
+            ok_e = (G_s.row != G_s.col) & pos_c[G_s.row] & pos_c[G_s.col]
+            if not np.any(ok_e):
+                continue
+            ru, rv, gw = G_s.row[ok_e], G_s.col[ok_e], G_s.data[ok_e]
+            r_mu = float(np.mean(r_c[pos_c]))
+            cov_spatial = float(np.sum(gw * (r_c[ru] - r_mu) * (r_c[rv] - r_mu)) / max(float(np.sum(gw)), 1e-300))
+            if cov_spatial <= 0.0:
+                continue
+
+            # Exact bilateral boundary-respecting affinity (scale = analytical counting variance v_u + v_v)
+            aff = np.exp(-0.5 * ((r_c[ru] - r_c[rv]) ** 2) / np.maximum(var_count[ru] + var_count[rv], 1e-12))
+            if edge_int_mat is not None:
+                ei_s = np.asarray(edge_int_mat[cells, cells][ru, rv]).ravel()
+                aff = aff * ei_s
+            w_e = gw * aff
+            W_b = sp.csr_matrix((w_e, (ru, rv)), shape=(n_s, n_s))
+            # 1-hop bilateral estimate combining self + compatible neighbors (exact inverse-variance weighting)
+            inv_v = np.where(pos_c, 1.0 / np.maximum(var_count, 1e-12), 0.0)
+            num_r = inv_v * r_c + np.asarray(W_b @ (inv_v * r_c)).ravel()
+            den_r = inv_v + np.asarray(W_b @ inv_v).ravel()
+            f_raw = np.where(den_r > 1e-30, num_r / np.maximum(den_r, 1e-30), 1.0)
+            # Effective bilateral variance of f_raw (includes both counting noise and empirical cell-level dispersion)
+            w_self = inv_v / np.maximum(den_r, 1e-30)
+            w_nbr2 = np.asarray(W_b.multiply(W_b) @ (inv_v * inv_v)).ravel() / np.maximum(den_r * den_r, 1e-30)
+            n_eff_b = 1.0 / np.maximum(w_self * w_self + w_nbr2, 1e-30)
+            # Compatible-edge Rice dispersion (captures correlated cell-type variance within domains, ignoring sharp borders)
+            emp_var = 0.5 * float(np.sum(w_e * (r_c[ru] - r_c[rv]) ** 2) / max(float(np.sum(w_e)), 1e-30)) if float(np.sum(w_e)) > 1e-12 else 0.0
+            noise_tot = np.maximum(1.0 / np.maximum(den_r, 1e-30), emp_var / np.maximum(n_eff_b, 1.0))
+            f = 1.0 + cov_spatial / np.maximum(cov_spatial + noise_tot, 1e-300) * (f_raw - 1.0)
             f = np.where(np.isfinite(f) & (f > 1e-6), f, 1.0)
-            factor[cells] = f * (total[cells].sum() / np.sum(total[cells] * f))
+            factor[cells] = f * (Ti.sum() / np.sum(Ti * f))
     return factor
 
 
@@ -467,6 +498,11 @@ def find_svgs(
         X.has_sorted_indices = False
     else:
         X = X[order]
+    if edge_integrity is not None and dec.E > 0:
+        rank_e = np.empty(N, dtype=np.int64)
+        rank_e[order] = np.arange(N)
+        ends_e = np.sort(rank_e[dec.edges], axis=1)
+        edge_integrity = np.asarray(edge_integrity, dtype=np.float64)[np.lexsort((ends_e[:, 1], ends_e[:, 0]))]
     dec, total = dec.taken_in(order), total[order]
     state_basis = None if state_basis is None else np.asarray(state_basis)[order]
     sections = [slice(int(cells[0]), int(cells[-1]) + 1) for cells in dec.sample_indices]
@@ -497,13 +533,58 @@ def find_svgs(
     if counts:
         depth, mode = np.maximum(total, 0.0), "raw"
         if G >= 2 and N >= 4:
-            factor, seen = _capture(arrays, dec, sections, levels, bases, X, depth, batch_genes), depth > 0.0
+            factor, seen = _capture(arrays, dec, sections, levels, bases, X, depth, batch_genes, edge_integrity=edge_integrity), depth > 0.0
             change, mode, depth = np.log(np.maximum(factor, 1e-12)) * seen, "eb_ivw", depth * factor
             worst = float(np.abs(change).max())
             spread = max(float(np.sqrt(np.sum(change[cells] ** 2) / max(int(seen[cells].sum()), 1))) for cells in sections)
 
-    # Hot spots: cells of like depth, or cells in surroundings of like depth, trade places (all cells of a sample, if the values are neither counts nor 0/1)
-    around = arrays.get(finest.walk(arrays.put(depth[:, None]), SPOTS[-1])).ravel() if undivided else np.zeros(N)
+    # Hot spots: stratify counts/binary by depth and continuous matrices by conditional oscillatory dispersion:
+    # under any zero-mean spatially independent symmetric noise, sign((G_lso @ Z)_i) is independent of |Z_i| with
+    # P(Z_i * (G_lso @ Z)_i <= 0 | |Z_i|) = 1/2, so E[Z_i^2 | Z_i * (G_lso @ Z)_i <= 0] == sigma(x_i)^2 exactly
+    # (0 constants, 0 median clamp, exact sign-flip/+shift/*scale/colperm/batch_genes invariance) while excluding
+    # spatially coherent up-regulated AND down-regulated compact niches (Z_i * (G_lso @ Z)_i > 0).
+    if undivided:
+        around = arrays.get(finest.walk(arrays.put(depth[:, None]), SPOTS[-1])).ravel()
+    else:
+        G_lso = dec.G0.copy().tocsr()
+        G_lso.setdiag(0.0)
+        G_lso.eliminate_zeros()
+        d_lso = np.asarray(G_lso.sum(axis=1)).ravel()
+        G_lso = sp.diags(np.where(d_lso > 0.0, 1.0 / np.maximum(d_lso, 1e-300), 0.0)) @ G_lso
+        osc_sum = np.zeros(N, dtype=np.float64)
+        osc_cnt = np.zeros(N, dtype=np.float64)
+        any_act = False
+        blk_r = int(batch_genes) if batch_genes else max(1, min(G, (2 ** 21) // max(N, 1)))
+        for g0 in range(0, G, blk_r):
+            Xb_r = _dense(X, g0, min(g0 + blk_r, G)).astype(np.float64, copy=False)
+            Z_blk = np.zeros_like(Xb_r)
+            blk_act = False
+            for cells in sections:
+                Xs = Xb_r[cells]
+                Xc = Xs - np.mean(Xs, axis=0, keepdims=True)
+                sd = np.sqrt(np.mean(Xc * Xc, axis=0))
+                act = sd > 1e-12
+                if np.any(act):
+                    Z_blk[cells, act] = Xc[:, act] / sd[act][None, :]
+                    blk_act = True
+                    any_act = True
+            if blk_act:
+                nb = G_lso @ Z_blk
+                mask = (Z_blk != 0.0) & ((Z_blk * nb) <= 0.0)
+                osc_sum += np.sum(np.where(mask, Z_blk * Z_blk, 0.0), axis=1)
+                osc_cnt += np.sum(mask, axis=1)
+        if any_act:
+            osc_sd = np.zeros(N, dtype=np.float64)
+            for cells in sections:
+                cnt_s = osc_cnt[cells]
+                has_c = cnt_s > 0.0
+                if np.any(has_c):
+                    vals = np.sqrt(osc_sum[cells][has_c] / cnt_s[has_c])
+                    med_s = float(np.median(vals))
+                    osc_sd[cells] = np.where(has_c, np.sqrt(np.where(has_c, osc_sum[cells] / np.maximum(cnt_s, 1.0), 0.0)), med_s)
+            around = arrays.get(finest.walk(arrays.put(osc_sd[:, None]), SPOTS[-1])).ravel()
+        else:
+            around = np.zeros(N)
     among_like_cells = HotSpots(arrays, finest, lengths, sections, like_cells(depth, sections)) if counts else None
     in_like_places = HotSpots(arrays, finest, lengths, sections, like_cells(around, sections))
 

@@ -54,23 +54,51 @@ def recover_exact_counts(X: np.ndarray | sp.spmatrix) -> tuple[sp.csr_matrix | N
             Xc = sp.csr_matrix((np.rint(Xc.data).astype(np.float32), Xc.indices.copy(), Xc.indptr.copy()), shape=Xc.shape)
         # Explicit zeros need no pruning; Xc may be the caller’s own CSR.
         return Xc, tag
-    # Fast prefix guard (512 rows) against negative, non-finite, or binary 0/1 matrices
-    n_pr = min(N, 512)
-    Xp = X[:n_pr]
-    vp = Xp.data if sp.issparse(Xp) else np.asarray(Xp).ravel()
-    if vp.size > 0:
-        if not np.all(np.isfinite(vp)) or float(np.min(vp)) < 0.0:
-            return None, "neg_or_nonfinite"
-        vmax_p = float(np.max(vp))
-        if vmax_p < 1.0 + 1e-6 and np.all((vp <= 1e-6) | (np.abs(vp - 1.0) <= 1e-6)):
-            return None, "binary_or_constant"
+    # Row-order-invariant full-matrix guard + densest-512-row fast probe (matching canonical.maybe_recover_counts)
+    vals = X.data if sp.issparse(X) else np.asarray(X).ravel()
+    if vals.size == 0:
+        return None, "empty"
+    if not np.all(np.isfinite(vals)) or float(np.min(vals)) < 0.0:
+        return None, "neg_or_nonfinite"
+    vmax = float(np.max(vals))
+    if vmax < 1.0 + 1e-6 and np.all((vals <= 1e-6) | (np.abs(vals - 1.0) <= 1e-6)):
+        return None, "binary_or_constant"
+    Xp = None
+    if N > 512:
+        if sp.issparse(X):
+            Xc = X.tocsr(copy=True)
+            Xc.sum_duplicates()
+            Xc.eliminate_zeros()
+            nnz_r = np.diff(Xc.indptr)
+            nz = np.flatnonzero(nnz_r > 0)
+            if len(nz) > 512:
+                Xnz = Xc[nz]
+                rsum = np.asarray(Xnz.sum(axis=1)).ravel()
+                r2 = np.asarray(Xnz.power(2).sum(axis=1)).ravel()
+                rmax = np.asarray(Xnz.max(axis=1).toarray()).ravel()
+                Xp = Xnz[np.lexsort((-rmax, -r2, -rsum, -nnz_r[nz]))[:512]]
+        else:
+            Xd = np.asarray(X)
+            nnz_r = np.count_nonzero(Xd, axis=1)
+            nz = np.flatnonzero(nnz_r > 0)
+            if len(nz) > 512:
+                Xnz = Xd[nz]
+                rsum = Xnz.sum(axis=1)
+                r2 = np.einsum("ij,ij->i", Xnz, Xnz)
+                rmax = np.max(Xnz, axis=1)
+                Xp = Xnz[np.lexsort((-rmax, -r2, -rsum, -nnz_r[nz]))[:512]]
     for lb, tag in ((None, "rec_ln"), (2.0, "rec_log2"), (10.0, "rec_log10")):
-        if N > n_pr and vp.size > 0:
-            cp_r, _ = _canonical_recover_counts(Xp, log_base=lb)
-            if cp_r is None:
+        if Xp is not None:
+            cp_r, p_info = _canonical_recover_counts(Xp, log_base=lb)
+            ambig = (
+                p_info.get("reason") in ("binary_or_constant", "non_finite_or_negative")
+                or (isinstance(p_info.get("log1p"), dict) and p_info["log1p"].get("reason") == "binary_or_constant")
+                or (lb is None and isinstance(p_info.get("linear"), dict) and p_info["linear"].get("reason") == "binary_or_constant")
+            )
+            if cp_r is None and not ambig:
                 continue
         c_rec, info = _canonical_recover_counts(X, log_base=lb)
-        if c_rec is not None:
+        if c_rec is not None and info.get("verified", True):
             mode = "rec_lin" if info.get("mode") == "linear" else tag
             return c_rec, mode
     return None, "unrecoverable"

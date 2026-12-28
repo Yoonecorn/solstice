@@ -966,7 +966,10 @@ class _MultiSampleREMLFFT:
     def __init__(self, dec: SpatialComplex, W_geo: np.ndarray | None = None, seed: int = 0, n_reml_blocks: int = 3):
         self.dec = dec
         self._W_geo_default = W_geo
-        self._M_diag = np.maximum(dec.M_diag, 1e-12)
+        # Dimensionless own-frame cell masses (scale-invariant across arbitrary physical coordinate units)
+        w_pos = dec.weight[dec.weight > 0.0]
+        w_med = float(np.median(w_pos)) if len(w_pos) else 1.0
+        self._M_diag = np.maximum(dec.weight, max(1e-12 * w_med, 1e-300))
         self._inv_sqrt_M = 1.0 / np.sqrt(self._M_diag)
         # Exact unit-diagonal guaranteed-PSD 1-hop DEC-graph kernel K_1hop = D1^{-1/2} (I+G0)^T (I+G0) D1^{-1/2}
         g0_col_sq = np.asarray(dec.G0.power(2).sum(axis=0)).ravel()
@@ -975,11 +978,12 @@ class _MultiSampleREMLFFT:
         self.sub_blocks: list[list[_SingleSampleREMLSPDE]] = []
         self.engines: list[_SingleSampleREMLSPDE] = []
         self._sample_lex_orders: list[np.ndarray] = []
+        inv_u = 1.0 / max(float(dec.unit), 1e-300)
         for s_i, idx_s in enumerate(dec.sample_indices):
-            cs = dec.coords[idx_s]
+            cs = (dec.coords[idx_s] - dec.coords[idx_s].mean(axis=0, keepdims=True)) * inv_u
             self._sample_lex_orders.append(_canonical_lex_order(cs))
-            h0_s = float(dec.h0_per_sample[s_i])
-            L_s = float(dec.L_omega_per_sample[s_i])
+            h0_s = float(dec.h0_per_sample[s_i]) * inv_u
+            L_s = float(dec.L_omega_per_sample[s_i]) * inv_u
             blk_idxs = _draw_disjoint_reml_blocks(cs, 384, self.n_reml_blocks, seed + s_i + 909)
             blks = [
                 _SingleSampleREMLSPDE(cs, h0_s, L_s, seed=seed + s_i, device=dec.device, sub_idx_override=sb)
@@ -1004,11 +1008,12 @@ class _MultiSampleREMLFFT:
                 self._Zh = np.empty((self.dec.N, self._n_hutch), dtype=np.float64)
                 for idx_s, ord_s in zip(self.dec.sample_indices, self._sample_lex_orders):
                     self._Zh[idx_s[ord_s]] = rng_h.normal(0.0, 1.0, size=(len(idx_s), self._n_hutch))
-            u_h = self.dec.solve_resolvent(self._Zh * self._inv_sqrt_M[:, None], float(lam_spde), tol=self._spde_tol)
+            lam_phys = float(lam_spde) * self.dec.unit
+            u_h = self.dec.solve_resolvent(self._Zh * self._inv_sqrt_M[:, None], lam_phys, tol=self._spde_tol)
             raw_d = np.mean(u_h * u_h, axis=1)
             med_d = max(float(np.median(raw_d)), 1e-18)
             sm_d = np.maximum(
-                self.dec.solve_resolvent(raw_d, max(1.5 * float(lam_spde), 2.0 * self.dec.h0), tol=self._spde_tol),
+                self.dec.solve_resolvent(raw_d, max(1.5 * lam_phys, 2.0 * self.dec.h0), tol=self._spde_tol),
                 0.30 * med_d,
             )
             self._inv_sqrt_d_cache[key] = 1.0 / np.sqrt(np.maximum(sm_d, 1e-18))
@@ -1089,13 +1094,14 @@ class _MultiSampleREMLFFT:
         C = V2.shape[1]
         isd = self._get_inv_sqrt_d(lam_spde)
         idx_s = self.dec.sample_indices[s_i]
+        lam_phys = float(lam_spde) * self.dec.unit
         if self.dec.n_samples == 1:
             W_in = (V2 * isd[:, None]) / self._M_diag[:, None]
-            U = self.dec.solve_resolvent(W_in, float(lam_spde), tol=self._spde_tol)
+            U = self.dec.solve_resolvent(W_in, lam_phys, tol=self._spde_tol)
             return np.sum(self._M_diag[:, None] * (U * U), axis=0)
         W_full = np.zeros((self.dec.N, C), dtype=np.float64)
         W_full[idx_s] = (V2 * isd[idx_s, None]) / self._M_diag[idx_s, None]
-        U_full = self.dec.solve_resolvent(W_full, float(lam_spde), tol=self._spde_tol)
+        U_full = self.dec.solve_resolvent(W_full, lam_phys, tol=self._spde_tol)
         Us = U_full[idx_s]
         return np.sum(self._M_diag[idx_s, None] * (Us * Us), axis=0)
 
@@ -1457,32 +1463,38 @@ class _MultiSampleREMLFFT:
 
 
 def multiscale_density_basis(coords: np.ndarray, dec: SpatialComplex) -> np.ndarray:
-    """Native 2D/3D multiscale nonlinear local cell-density basis (per-sample aware)."""
+    """Native 2D/3D multiscale nonlinear local cell-density basis in dimensionless own-frame units."""
     N, ndim = dec.N, dec.ndim
     feats_all = np.zeros((N, 5), dtype=np.float64)
-    r0 = 1.0 / np.maximum(dec.star0, 1e-8)
+    w_pos = dec.weight[dec.weight > 0.0]
+    w_med = float(np.median(w_pos)) if len(w_pos) else 1.0
+    r0 = 1.0 / np.maximum(dec.weight, max(1e-12 * w_med, 1e-300))
     feats_all[:, 0] = r0
     feats_all[:, 1] = dec.solve_resolvent(r0, lam=2.0 * dec.h0)
-    for idx_s in dec.sample_indices:
-        cs = dec.coords[idx_s]
+    for s_i, idx_s in enumerate(dec.sample_indices):
+        cs = dec.place[idx_s]
         ns = len(idx_s)
         tree = cKDTree(cs)
+        d_floor = max(1e-12 * (float(dec.own_h0[s_i]) ** ndim), 1e-300)
         for fi, k in enumerate((4, 16, 64), start=2):
             if k < ns:
                 dk, _ = tree.query(cs, k=k, workers=-1)
-                feats_all[idx_s, fi] = 1.0 / np.maximum(dk[:, -1] ** ndim, 1e-8)
+                feats_all[idx_s, fi] = 1.0 / np.maximum(dk[:, -1] ** ndim, d_floor)
             else:
                 feats_all[idx_s, fi] = r0[idx_s]
-    F = (feats_all - feats_all.mean(axis=0)) / np.maximum(feats_all.std(axis=0), 1e-8)
+    f_scale = np.maximum(np.mean(np.abs(feats_all), axis=0), 1e-300)
+    F = (feats_all - feats_all.mean(axis=0)) / np.maximum(feats_all.std(axis=0), 1e-12 * f_scale)
     return np.hstack([F, F ** 2, np.maximum(0.0, F)])
 
 
 def _spatial_poly_basis(dec: SpatialComplex) -> np.ndarray:
-    """Per-sample quadratic spatial trend basis (zero cross-slide trend confounding in multi-sample cohorts)."""
+    """Per-sample quadratic spatial trend basis in dimensionless own-frame coordinates."""
     N, ndim = dec.N, dec.ndim
     n_poly = ndim + (ndim * (ndim + 1)) // 2
     if dec.n_samples <= 1:
-        c = (dec.coords - dec.coords.mean(axis=0)) / (np.std(dec.coords, axis=0) + 1e-8)
+        c0 = dec.place - dec.place.mean(axis=0)
+        sd = np.std(c0, axis=0)
+        c = c0 / np.maximum(sd, max(1e-12 * float(np.max(sd)), 1e-300))
         cols = [c[:, d] for d in range(ndim)]
         for i in range(ndim):
             for j in range(i, ndim):
@@ -1490,8 +1502,10 @@ def _spatial_poly_basis(dec: SpatialComplex) -> np.ndarray:
         return np.column_stack(cols)
     out = np.zeros((N, dec.n_samples * n_poly), dtype=np.float64)
     for s_i, idx_s in enumerate(dec.sample_indices):
-        cs = dec.coords[idx_s]
-        c = (cs - cs.mean(axis=0)) / (np.std(cs, axis=0) + 1e-8)
+        cs = dec.place[idx_s]
+        c0 = cs - cs.mean(axis=0)
+        sd = np.std(c0, axis=0)
+        c = c0 / np.maximum(sd, max(1e-12 * float(np.max(sd)), 1e-300))
         cols = [c[:, d] for d in range(ndim)]
         for i in range(ndim):
             for j in range(i, ndim):
@@ -1900,12 +1914,27 @@ def find_signaling(
         R_bar_cf = R_bar_all[:, r2pos[ri]]
         R_bar_pos = R_bar_cf - r_min_shift
         R_res = R_res_all[:, r2pos[ri]]
-        # Shift- and scale-invariant, triplet-local within-domain receptor variance share 1 - R^2_geo(R)
-        # (floored at 1e-6 relative variance, i.e. CV < 0.1% treated as constitutive since R_vec is unit-RMS);
-        # channel gate keeps Channel 2 (which lacks receptor control) off whenever R varies within domains.
-        _var_r = float(np.var(R_vec))
-        r_res_frac = float(np.clip(float(np.var(R_res)) / max(_var_r, 1e-6), 0.0, 1.0)) if _var_r > 0.0 else 0.0
-        w_het = float(r_res_frac / (r_res_frac + 0.01))
+        # Exact per-domain normal likelihood-ratio posterior w_het_k = 1 - (1 - s_k)^(n_k / 2) (0 magic constants):
+        # bound within-domain residual variance by within-domain total variance Var_k(R) so finite-sample global
+        # OLS spillover from unrelated noisy domains can never jump w_het discontinuously on near-constitutive R.
+        # Canonical row order for bit-exact row-shuffle invariance (< 1e-14).
+        _lex = np.concatenate([idx_s[o] for idx_s, o in zip(dec.sample_indices, reml_engine._sample_lex_orders)])
+        _var_r_glob = float(np.var(R_vec[_lex]))
+        w_het_cell = np.zeros(N, dtype=np.float64)
+        for _d_col in range(D_oh.shape[1]):
+            _mk_ord = _lex[D_oh[_lex, _d_col] > 0.5]
+            _nk = len(_mk_ord)
+            if _nk < 2:
+                continue
+            _vr_k = float(np.var(R_vec[_mk_ord]))
+            _vres_k = min(float(np.var(R_res[_mk_ord])), _vr_k)
+            _denom = max(_var_r_glob, _vr_k, 1e-6)
+            if _vres_k > 0.0:
+                _s_k = float(np.clip(_vres_k / _denom, 0.0, 1.0 - 1e-12))
+                w_het_cell[_mk_ord] = float(-np.expm1(0.5 * _nk * np.log1p(-_s_k)))
+        _l_wt = np.maximum(L_vec, 0.0) ** 2 + np.asarray(dec.G0 @ np.maximum(L_vec, 0.0)).ravel() ** 2
+        _lw_sum = float(np.sum(_l_wt[_lex]))
+        w_het = float(np.sum(_l_wt[_lex] * w_het_cell[_lex]) / _lw_sum) if _lw_sum > 1e-30 else float(np.mean(w_het_cell[_lex]))
 
         if t_idxs is not None:
             T_mat_raw = np.mean(np.column_stack([get_col(ti) for ti in t_idxs]), axis=1, keepdims=True)
@@ -1942,7 +1971,7 @@ def find_signaling(
         pair_ctx.append({
             "li": li, "ri": ri, "t_idxs": t_idxs, "label": p["label"],
             "L_vec": L_vec, "R_vec": R_vec, "R_pos": R_pos, "R_bar_cf": R_bar_cf, "R_bar_pos": R_bar_pos,
-            "R_res": R_res, "w_het": w_het, "T_mat_raw": T_mat_raw, "one_sided": one_sided,
+            "R_res": R_res, "w_het": w_het, "w_het_cell": w_het_cell, "T_mat_raw": T_mat_raw, "one_sided": one_sided,
             "use_nbr_ctrl": use_nbr_ctrl, "W_cell": W_cell, "w_lo": _w_lo_vec, "Rr_shared": np.hstack([R_res[:, None], R_res[:, None] * G0_D, R_res[:, None] * D_oh, R_res[:, None] * poly, R_res[:, None] * dens_lin]), "oof_elig": oof_elig,
             "scale_pvals": [], "flux_scale_pvals": [], "scale_tstats": [], "scale_r2s": [],
             "best_inst": np.zeros(N, dtype=np.float64), "best_r2": -np.inf,
@@ -1974,7 +2003,7 @@ def find_signaling(
             use_nbr_ctrl = ctx["use_nbr_ctrl"]
             W_cell = ctx["W_cell"]
             R_pos, R_res, R_bar_cf, R_bar_pos = ctx["R_pos"], ctx["R_res"], ctx["R_bar_cf"], ctx["R_bar_pos"]
-            w_het = ctx["w_het"]
+            w_het_cell = ctx["w_het_cell"]
             upos = upos_all[:, l2pos[li]]
             udL = udL_all[:, l2pos[li]]
 
@@ -2025,37 +2054,52 @@ def find_signaling(
                     R_res[:, None] * dens_lin,
                 ])
 
-            w1_raw = w_het ** 2
-            w2_raw = (1.0 - w_het) ** 4
-            w_tot = max(w1_raw + w2_raw, 1e-12)
-            w1 = w1_raw / w_tot
-            w2 = w2_raw / w_tot
+            # Per-domain channel weighting by ligand-active heterogeneity (zero global cliff / zero exponents):
+            # Channel 1 activates strictly in variable-R domains; Channel 2 activates strictly in constitutive-R domains.
+            w1_c = w_het_cell
+            w2_c = 1.0 - w_het_cell
+            e_l = upos * upos + udL * udL
+            e_tot = float(np.sum(e_l))
+            w_het_s = float(np.sum(e_l * w1_c) / e_tot) if e_tot > 1e-30 else float(np.mean(w1_c))
 
             z1n = np.zeros(N, dtype=np.float64)
-            if w1 > 1e-6 and float(np.std(R_res)) > 1e-8:
-                z1, _ = ols_orth_residual(W_c1, R_res * uc_orth, device=dev)
+            if float(np.max(w1_c)) > 1e-6 and float(np.std(w1_c * R_res)) > 1e-8:
+                z1, _ = ols_orth_residual(W_c1, (w1_c * R_res) * uc_orth, device=dev)
                 if np.std(z1) > 1e-8:
                     z1n = z1 / np.std(z1)
 
             z2n = np.zeros(N, dtype=np.float64)
-            if w2 > 1e-6:
-                # Exact orthogonal mass-action Channel 2 (R_bar_pos * udL, zero R_res * udL double-counting)
-                z2, _ = ols_orth_residual(W_t_full, R_bar_pos * udL, device=dev)
+            if float(np.max(w2_c)) > 1e-6:
+                # Exact orthogonal mass-action Channel 2 restricted to constitutive-R domains
+                z2, _ = ols_orth_residual(W_t_full, (w2_c * R_bar_pos) * udL, device=dev)
                 if np.std(z2) > 1e-8:
                     z2n = z2 / np.std(z2)
 
-            z_uni = w1 * z1n + w2 * z2n
+            _w1_sq, _w2_sq = w_het_s * w_het_s, (1.0 - w_het_s) * (1.0 - w_het_s)
+            _w_sum = max(_w1_sq + _w2_sq, 1e-30)
+            w1, w2 = _w1_sq / _w_sum, _w2_sq / _w_sum
+            has1 = float(np.std(z1n)) > 1e-8
+            has2 = float(np.std(z2n)) > 1e-8
+            if has1 and has2:
+                z_uni = w1 * z1n + w2 * z2n
+            elif has1:
+                z_uni, w1, w2 = z1n, 1.0, 0.0
+            elif has2:
+                z_uni, w1, w2 = z2n, 0.0, 1.0
+            else:
+                z_uni = np.zeros(N, dtype=np.float64)
             pillar_ps, ch_tstats, ch_r2s = [], [], []
             zn = (z_uni / np.std(z_uni)) if np.std(z_uni) > 1e-8 else None
             q_cache_zn: dict[tuple[int, int], float] = {}
 
-            # Build smooth high-receptor-support WLS basis (zero on R=0; reduces smoothly to Ch2 as w1->0)
-            w_hi_raw = np.where(R_pos > 0.0, np.maximum(R_res, 0.0), 0.0)
+            # Build smooth per-cell weighted high-receptor-support WLS basis (zero on R=0; reduces smoothly to Ch2 as w1->0)
+            w_hi_raw = np.where(R_pos > 0.0, np.maximum(w1_c * R_res, 0.0), 0.0)
             m_whi = float(np.mean(w_hi_raw))
-            m_rpos = float(np.mean(R_pos))
+            w_lo_raw = w2_c * R_pos
+            m_wlo = float(np.mean(w_lo_raw))
             w_rec = (
                 (w1 * (w_hi_raw / m_whi) if (w1 > 1e-6 and m_whi > 1e-12) else 0.0)
-                + (w2 * (R_pos / m_rpos) if (w2 > 1e-6 and m_rpos > 1e-12) else 0.0)
+                + (w2 * (w_lo_raw / m_wlo) if (w2 > 1e-6 and m_wlo > 1e-12) else 0.0)
             )
             pm_rec = None
             sw_rec_p = None

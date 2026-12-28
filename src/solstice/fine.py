@@ -745,14 +745,26 @@ class FineStep:
         self._at = Z, Z_free, s, t, z, A
         return self
 
+    @staticmethod
+    def _posteriors(c: _Cells, W: sp.spmatrix | None, z: np.ndarray, pull: float) -> np.ndarray:
+        """Post-FineStep domain posterior probabilities (N, K_final) aligned to the final settled domains."""
+        K = len(c.m)
+        logits = -c.costs()
+        if W is not None and np.isfinite(pull) and pull > 0.0:
+            H = sp.csr_matrix((np.ones(len(z), dtype=np.float64), (np.arange(len(z)), z)), shape=(len(z), K))
+            logits = logits + pull * (W @ H).toarray()
+        return _softmax(logits)
+
     def finish(self, coords) -> np.ndarray:
-        """Settles the borders and returns the domains."""
+        """Settles the borders and returns the domains (storing post-FineStep posteriors on self.probs_)."""
         Z, Z_free, s, t, z, A = self._at
         del self._at
         z = self._borders(Z, Z_free, s, t, z, A)
         c = _Cells(Z, s, z, A.shape[1], t)
         self.last = c.T, c.m, c.P
-        return settle(coords, t.W, c)
+        z_out = settle(coords, t.W, c)
+        self.probs_ = self._posteriors(c, t.W, z_out, self.pull)
+        return z_out
 
     def directions(self) -> np.ndarray:
         """Directions in which the domains differ (columns); the noise inside the domains is of size one in each."""
@@ -869,17 +881,25 @@ class FineStep:
         c2 = c.with_domain(Z, t, ix[(g >= g_min)[lab]])
         return "small", (c.T, c.m, c.P), m, g_min, gone, (c2.T, c2.m, c2.P)
 
-    def apply(self, Z, s, W, z, A, coords) -> np.ndarray:
-        """The same steps, with the profiles and levels found by fit()."""
+    def apply(self, Z, s, W, z, A, coords, return_probs: bool = False):
+        """The same steps, with the profiles and levels found by fit() (strictly pure: never mutates self)."""
         t = _Contacts(W, self.pull) if self.steps else None
         for step in self.steps:
             z, A = _apply(step, Z, s, t, z, A)
-        return settle(coords, W, _Cells(Z, s, z, len(self.last[1]), None, *self.last))
+        c = _Cells(Z, s, z, len(self.last[1]), None, *self.last)
+        z_out = settle(coords, W, c)
+        if return_probs:
+            return z_out, self._posteriors(c, W, z_out, self.pull)
+        return z_out
 
-    def nearest(self, Z, s, first: bool = False) -> np.ndarray:
+    def nearest(self, Z, s, first: bool = False, return_probs: bool = False):
         """Domain of single cells without a tissue around them; first: among the domains that fit() started from."""
         model = self.first if first else self.last
-        return _Cells(Z, s, np.zeros(len(Z), dtype=np.int64), len(model[1]), None, *model).costs().argmin(axis=1)
+        c = _Cells(Z, s, np.zeros(len(Z), dtype=np.int64), len(model[1]), None, *model)
+        z_out = c.costs().argmin(axis=1)
+        if return_probs:
+            return z_out, self._posteriors(c, None, z_out, 0.0)
+        return z_out
 
 
 def _apply(step: tuple, Z, s, t: _Contacts, z: np.ndarray, A: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
