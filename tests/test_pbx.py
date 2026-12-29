@@ -214,9 +214,11 @@ def test_pbx_end_to_end_parity_all_entry_points(tmp_path: Path):
     lr = [("G0", "G1", ["G2"])]
     cc_raw = m_raw.find_signaling(X, lr_pairs=lr)
     cc_pbx = solstice.SOLSTICE(device="cpu", seed=0).find_signaling(pbx_path, lr_pairs=lr, domains=r_raw.domains)
-    cc_st = solstice.find_signaling(pbx_path, domains=r_raw.domains, lr_pairs=lr, seed=0)
+    cc_st = solstice.find_signaling(pbx_path, domains=r_raw.domains, lr_pairs=lr)
     assert np.allclose(cc_raw.table["p_val"].to_numpy(), cc_pbx.table["p_val"].to_numpy(), rtol=0.0, atol=1e-12)
     assert np.allclose(cc_raw.table["p_val"].to_numpy(), cc_st.table["p_val"].to_numpy(), rtol=0.0, atol=1e-12)
+    cc_pos = solstice.find_signaling(pbx_path, lr)
+    assert len(cc_pos.table) == len(lr)
 
     ad = pytest.importorskip("anndata")
     assert ad is not None
@@ -393,3 +395,65 @@ def test_pbx_stateful_unsorted_multislice_and_flat3d_reuse(tmp_path):
         mf_r = solstice.SOLSTICE(device="cpu", seed=0); mf_r.fit(X3, c3, gene_names=gnames, n_domains=2)
         assert mf_p._matches_fitted_geometry(c3, None)
         assert np.array_equal(mf_p.find_svgs(p3).pvals, mf_r.find_svgs(X3).pvals)
+
+
+def test_pbx_deflate_rfc1951_bomb_guard_and_ccc_shim():
+    """Deflate raw_size exceeding the RFC-1951 1032x ceiling raises PbxError immediately, and solstice.ccc shim re-exports signaling."""
+    from solstice._pbx import CODEC_DEFLATE, PbxError, _decompress
+    from solstice.ccc import CCCResult, find_signaling
+    import solstice.signaling as sig_mod
+    assert find_signaling is sig_mod.find_signaling and CCCResult is sig_mod.CCCResult
+    with pytest.raises(PbxError, match="RFC-1951"):
+        _decompress(b"\x03\x00", CODEC_DEFLATE, 10_000_000)
+    with pytest.raises(PbxError):
+        _decompress(b"", CODEC_DEFLATE, 100)
+    with pytest.raises(PbxError):
+        _decompress(b"", CODEC_DEFLATE, 0)
+
+
+def test_pbx_empty_deflate_shard_end_to_end_and_standalone_signaling_parity(tmp_path):
+    """Empty deflate shards raise PbxError end-to-end and standalone find_signaling(pbx, lr) matches SOLSTICE."""
+    from solstice._pbx import CODEC_DEFLATE, PbxError, PbxReader, _decompress
+
+    for raw_sz in (0, 1, 100, 1032, 1033):
+        with pytest.raises(PbxError):
+            _decompress(b"", CODEC_DEFLATE, raw_sz)
+    with pytest.raises(PbxError):
+        _decompress(b"\xff\xff\xff", CODEC_DEFLATE, 10)
+
+    # End-to-end CRC-valid .pbx with size=0, raw=100 deflate gene shard raises PbxError (not zlib.error)
+    dic_b64 = base64.b64encode(np.array([0.0, 1.0, 2.0], dtype="<f4").tobytes()).decode("ascii")
+    t_empty = {"start": [0, 16], "offset": [0], "size": [0], "raw": [100], "crc": [0], "values": [1], "index_width": 2, "codec": CODEC_DEFLATE}
+    directory = {"meta": {}, "counts": {"dictionary": dic_b64, "cells": None, "genes": t_empty}, "blocks": []}
+    dir_raw = json.dumps(directory, separators=(",", ":")).encode("utf-8")
+    dir_packed = _deflate_raw(dir_raw)
+    dir_crc = zlib.crc32(dir_packed) & 0xFFFFFFFF
+    dir_offset = HEADER_LENGTH
+    data_offset = dir_offset + len(dir_packed)
+    file_len = data_offset
+    hdr_wo_crc = struct.pack(
+        "<8sHHIQIIIIIIQI",
+        MAGIC, VERSION, HEADER_LENGTH, 0, 64, 16,
+        dir_offset, len(dir_packed), len(dir_raw), dir_crc,
+        data_offset, file_len, min(file_len, 256 * 1024),
+    )
+    p_bad = tmp_path / "empty_deflate_raw100.pbx"
+    p_bad.write_bytes(hdr_wo_crc + struct.pack("<I", zlib.crc32(hdr_wo_crc) & 0xFFFFFFFF) + dir_packed)
+    with PbxReader(p_bad) as r:
+        with pytest.raises(PbxError):
+            r.read_counts_csr(force_gene_fallback=True)
+
+    # Standalone positional find_signaling(pbx, lr) & domains=None match SOLSTICE(seed=0).find_signaling(pbx, lr)
+    rng = np.random.default_rng(19)
+    gx, gy = np.meshgrid(np.arange(12, dtype=float), np.arange(12, dtype=float))
+    coords = np.column_stack([gx.ravel(), gy.ravel()])
+    X = rng.poisson(2.5, (144, 10)).astype(np.float32)
+    X[:72, :3] += rng.poisson(4.0, (72, 3))
+    gnames = [f"G{i}" for i in range(10)]
+    p_ok = write_synthetic_pbx(tmp_path / "ok.pbx", sp.csr_matrix(X), coords, gnames)
+    lr = [("G0", "G1", ["G2"])]
+    cc_m = solstice.SOLSTICE(device="cpu", seed=0).find_signaling(p_ok, lr_pairs=lr)
+    cc_kw = solstice.find_signaling(p_ok, lr_pairs=lr)
+    cc_pos = solstice.find_signaling(p_ok, lr)
+    assert np.array_equal(cc_m.table["p_val"].to_numpy(), cc_kw.table["p_val"].to_numpy())
+    assert np.array_equal(cc_m.table["p_val"].to_numpy(), cc_pos.table["p_val"].to_numpy())

@@ -890,13 +890,13 @@ class FineStep:
 
     def apply(self, Z, s, W, z, A, coords, return_probs: bool = False):
         """The same steps, with the profiles and levels found by fit() (strictly pure: never mutates self)."""
-        t = _Contacts(W, self.pull) if self.steps else None
+        t = _Contacts(W, self.pull)
         for step in self.steps:
             z, A = _apply(step, Z, s, t, z, A)
         c = _Cells(Z, s, z, len(self.last[1]), None, *self.last)
-        z_out = settle(coords, W, c)
+        z_out = settle(coords, t.W, c)
         if return_probs:
-            return z_out, self._posteriors(c, W, z_out, self.pull)
+            return z_out, self._posteriors(c, t.W, z_out, self.pull)
         return z_out
 
     def nearest(self, Z, s, first: bool = False, return_probs: bool = False):

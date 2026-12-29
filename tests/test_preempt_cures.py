@@ -1,12 +1,11 @@
 """Regression tests for v0.22.0 SVG calibration, mixed-density geometry, CCC invariance, transfer, and section normalization."""
 import numpy as np
-import pytest
 import scipy.sparse as sp
 from sklearn.metrics import adjusted_rand_score, roc_auc_score
 
 from solstice import SOLSTICE, SpatialComplex, find_signaling, find_svgs
 from solstice.anndata_io import _normalize_cp10k_log1p
-from solstice.coloc_m1 import recover_exact_counts as m1_rec
+from solstice.canonical import recover_exact_counts
 from solstice.geometry import NyquistGrid
 
 
@@ -113,10 +112,10 @@ def test_ccc_2d_and_3d_coordinate_scale_invariance():
     X3[:, 0] = 4.0 * d3 + rng.normal(0.0, 0.3, 512)
     X3[:, 1] = 1.0
     X3[:, 2] = 4.0 * d3 + rng.normal(0.0, 0.3, 512)
-    r1 = find_signaling(SpatialComplex(c3, device="cpu"), X3, np.zeros(512, dtype=int), [{"L": 0, "R": 1, "targets": [2]}], seed=0)
-    r2 = find_signaling(SpatialComplex(c3 * 1e-4, device="cpu"), X3, np.zeros(512, dtype=int), [{"L": 0, "R": 1, "targets": [2]}], seed=0)
-    assert abs(float(r1.table["p_val"].iloc[0]) - float(r2.table["p_val"].iloc[0])) < 1e-3
-    assert float(r2.table["p_val"].iloc[0]) > 0.05
+    asked = ["p_val", "ligand_p_val", "coloc_p_val"]
+    r1 = find_signaling(SpatialComplex(c3, device="cpu"), X3, np.zeros(512, dtype=int), [{"L": 0, "R": 1, "targets": [2]}]).table[asked].to_numpy()
+    r2 = find_signaling(SpatialComplex(c3 * 1e-4, device="cpu"), X3, np.zeros(512, dtype=int), [{"L": 0, "R": 1, "targets": [2]}]).table[asked].to_numpy()
+    assert np.allclose(r1, r2, atol=1e-3) and r2.min() > 0.05
 
     rng2 = np.random.default_rng(203)
     gx, gy = np.meshgrid(np.arange(30, dtype=float), np.arange(30, dtype=float))
@@ -128,14 +127,13 @@ def test_ccc_2d_and_3d_coordinate_scale_invariance():
     X2[:, 0] = 3.0 * dens2 + rng2.normal(0.0, 0.3, 900)
     X2[:, 1] = 1.0
     X2[:, 2] = 3.0 * dens2 + rng2.normal(0.0, 0.3, 900)
-    r2a = find_signaling(SpatialComplex(c2, device="cpu"), X2, np.zeros(900, dtype=int), [{"L": 0, "R": 1, "targets": [2]}], seed=0)
-    r2b = find_signaling(SpatialComplex(c2 * 1e-5, device="cpu"), X2, np.zeros(900, dtype=int), [{"L": 0, "R": 1, "targets": [2]}], seed=0)
-    assert abs(float(r2a.table["p_val"].iloc[0]) - float(r2b.table["p_val"].iloc[0])) < 1e-3
-    assert float(r2b.table["p_val"].iloc[0]) > 0.05
+    r2a = find_signaling(SpatialComplex(c2, device="cpu"), X2, np.zeros(900, dtype=int), [{"L": 0, "R": 1, "targets": [2]}]).table[asked].to_numpy()
+    r2b = find_signaling(SpatialComplex(c2 * 1e-5, device="cpu"), X2, np.zeros(900, dtype=int), [{"L": 0, "R": 1, "targets": [2]}]).table[asked].to_numpy()
+    assert np.allclose(r2a, r2b, atol=1e-3) and r2b.min() > 0.05
 
 
 def test_ccc_constitutive_domain_not_killed_by_zero_ligand_noisy_domain():
-    """Constitutive-R causal signaling in Domain 0 retains full power when an unrelated L=0 Domain 1 has noisy R."""
+    """A response to the ligand in Domain 0, where all cells bear the receptor alike, is found when an unrelated L=0 Domain 1 has noisy R."""
     rng = np.random.default_rng(67)
     coords = _grid(35, 35, seed=67)
     N = len(coords)
@@ -147,9 +145,8 @@ def test_ccc_constitutive_domain_not_killed_by_zero_ligand_noisy_domain():
     X[:, 1] = np.where(in_d0, 5.0, np.maximum(0.0, rng.normal(5.0, 2.0, N)))
     uL = np.asarray(dec.G0 @ X[:, 0])
     X[:, 2] = 0.8 * X[:, 1] * uL + rng.normal(0.0, 1.0, N)
-    r = find_signaling(dec, X, dom, [{"L": 0, "R": 1, "targets": [2]}], seed=0)
-    assert float(r.table["p_val"].iloc[0]) < 1e-10
-    assert float(r.table["t_stat"].iloc[0]) > 20.0
+    r = find_signaling(dec, X, dom, [{"L": 0, "R": 1, "targets": [2]}])
+    assert float(r.table["ligand_p_val"].iloc[0]) < 1e-6
 
 
 def test_transform_unseen_slide_and_disjoint_multisample_sections():
@@ -184,8 +181,8 @@ def test_transform_unseen_slide_and_disjoint_multisample_sections():
     assert float(np.abs(sol_ms.domain_model_._section_log_eff).max()) == 0.0
 
 
-def test_coloc_m1_count_recovery_row_order_invariant():
-    """coloc_m1.recover_exact_counts is strictly row-order invariant even when the first 512 rows are binary/sparse."""
+def test_count_recovery_row_order_invariant():
+    """recover_exact_counts is strictly row-order invariant even when the first 512 rows are binary/sparse."""
     rng = np.random.default_rng(201)
     N, G = 1225, 80
     X_cnt = np.zeros((N, G), dtype=np.int32)
@@ -198,10 +195,10 @@ def test_coloc_m1_count_recovery_row_order_invariant():
     X_log = _normalize_cp10k_log1p(sp.csr_matrix(X_cnt))
     perm = rng.permutation(N)
     col_p = rng.permutation(G)
-    c1, m1 = m1_rec(X_log)
-    c2, m2 = m1_rec(X_log[perm][:, col_p])
-    assert m1 == m2 == "rec_ln" and c1 is not None and c2 is not None
-    assert float(np.max(np.abs((c1[perm][:, col_p] - c2).toarray()))) == 0.0
+    c1, m1 = recover_exact_counts(X_log)
+    c2, m2 = recover_exact_counts(X_log[perm][:, col_p])
+    assert m1["verified"] and m2["verified"]
+    assert np.array_equal(c1.toarray(), X_cnt) and np.array_equal(c2.toarray(), X_cnt[perm][:, col_p])
 
 
 def test_post_finestep_diagnostics_and_heteroscedastic_niche_score():
@@ -285,10 +282,8 @@ def test_t334_mixed_density_spatial_null_expression_scale_and_3d_dup_perm():
     assert float(np.max(np.abs(s0.pvals - sp_.pvals))) < 1e-10
 
 
-def test_w_het_smooth_no_epsilon_cliff_and_transform_immutability():
-    """Per-domain receptor LR w_het transitions smoothly across sigma_R = 0..0.05 without an epsilon cliff, and transform() never mutates fine.probs_."""
-    from solstice import SOLSTICE, SpatialComplex, find_signaling
-
+def test_receptor_that_hardly_varies_and_transform_immutability():
+    """Where cells bear the receptor nearly alike (sigma_R = 0..0.05), the response to the ligand is found without a cliff, and transform() never mutates fine.probs_."""
     coords = _grid(35, 35, seed=67)
     N = len(coords)
     dec = SpatialComplex(coords, device="cpu", seed=0)
@@ -299,16 +294,13 @@ def test_w_het_smooth_no_epsilon_cliff_and_transform_immutability():
     z0 = rng.normal(0.0, 1.0, int((dom == 0).sum()))
     r1 = np.maximum(0.0, rng.normal(5.0, 2.0, int((dom == 1).sum())))
     eps = rng.normal(0.0, 1.0, N)
-    ws = []
     for sig_r in (0.0, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 5e-2):
         R = np.empty(N)
         R[dom == 0] = 5.0 + sig_r * z0
         R[dom == 1] = r1
         T = 0.8 * u_L * R + eps
-        row = find_signaling(dec, np.column_stack([L, R, T]), dom, lr_pairs=[(0, 1, [2])], seed=0).table.iloc[0]
-        assert float(row["p_val"]) < 1e-12, f"Collapsed at sigma_R={sig_r}: p={row['p_val']}, w_het={row['w_het']}"
-        ws.append(float(row["w_het"]))
-    assert ws[1] < 0.05 and ws[2] < 0.05 and ws[0] <= ws[1] + 1e-4 <= ws[3] + 1e-4 <= ws[4] + 1e-4
+        found = find_signaling(dec, np.column_stack([L, R, T]), dom, lr_pairs=[(0, 1, [2])]).table["ligand_p_val"].iloc[0]
+        assert float(found) < 1e-6, f"lost at sigma_R={sig_r}: p={found}"
 
     # Cleanup 3: transform() must never mutate fitted fine.probs_
     c_tr = _grid(20, 20, seed=5)

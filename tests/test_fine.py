@@ -749,3 +749,23 @@ def test_fine_apply_gone_empty_ix_matches_no_passing_piece():
     z_out, A_out = _apply(step, Z, s, t, z0, A)
     assert int((z_out == 1).sum()) == 0
     assert A_out.shape == (n, 3)
+
+
+def test_finestep_apply_matches_fit_confidence_and_edge_integrity_exactly():
+    """transform(X, c) on the training slide replays FineStep.finish's symmetrized t.W, matching fit() confidence and edge_integrity to 0.0."""
+    import solstice
+    rng = np.random.default_rng(0)
+    gx, gy = np.meshgrid(np.arange(16, dtype=float), np.arange(16, dtype=float))
+    c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.15, (256, 2))
+    dom = np.clip((c[:, 0] // 5.5).astype(int), 0, 2)
+    P = np.ones((3, 30), dtype=float)
+    for k in range(3):
+        P[k, 10 * k : 10 * (k + 1)] = 6.0
+    P /= P.sum(axis=1, keepdims=True)
+    X = sp.csr_matrix(rng.poisson(120.0 * P[dom]).astype(np.float32))
+    m = solstice.SOLSTICE(device="cpu", seed=0)
+    r_fit = m.fit(X, c, n_domains=3)
+    r_tr = m.transform(X, c)
+    assert np.array_equal(r_fit.domains, r_tr.domains)
+    assert float(np.max(np.abs(r_fit.confidence - r_tr.confidence))) == 0.0
+    assert float(np.max(np.abs(r_fit.edge_integrity - r_tr.edge_integrity))) == 0.0

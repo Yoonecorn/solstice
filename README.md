@@ -10,11 +10,18 @@ https://github.com/user-attachments/assets/cd3b07a4-be65-427e-be07-d0072885326e
 
 ## Benchmarks
 
-![SOLSTICE v0.23.0 benchmarks across 15 real slides, scaling, and controls](figures/fig_benchmarks.png)
+![SOLSTICE benchmarks across 15 real slides, scaling, and controls](figures/fig_benchmarks.png)
 
 - **Highest domain accuracy across real slides:** SOLSTICE reaches a median ARI of **0.67** when given the domain count and **0.60** when inferring it automatically across 15 public human cortex and mouse imaging slides, outperforming STAGATE, BANKSY, GraphST, BayesSpace, SpaGCN, and Scanpy + Leiden.
-- **Fast on CPU and scales to millions of cells:** Real slides finish in a geometric mean of **7.3 seconds** and **0.57 GiB** of memory on 8 CPU threads, and a 2-million-cell, 5,000-gene tissue completes in **5.6 minutes** using **14 GiB** of RAM.
-- **Strict false-discovery control and invariance:** Zero false calls across 480 adversarial null, depth-gradient, mixed cell-size, and geometric invariance checks (with 1 false split in 100 correlated random-noise controls), alongside **0.941** cortical layer marker AUROC across human DLPFC slides.
+- **Fast on CPU and scales to millions of cells:** Real slides finish in a geometric mean of **7.3 seconds** and **0.58 GiB** of memory on 8 CPU threads, and a 2-million-cell, 5,000-gene tissue completes in under **7 minutes** using **14 GiB** of RAM.
+- **Strict false-discovery control and invariance:** Zero false calls across 480 adversarial null, depth-gradient, mixed cell-size, and geometric invariance checks (with roughly 1 false split per 100 correlated random-noise controls), alongside **0.941** cortical layer marker AUROC across human DLPFC slides.
+
+## Cell-Cell Signaling
+
+![SOLSTICE signaling across public tools, null tissues, planted responses, melanoma interferon, range, and runtime](figures/fig2_signaling.png)
+
+- **Calibrated across multi-type tissues:** Comparing cells matched by kind, state, depth, surroundings, and place cuts multi-type null calls from **22–30% to 2–6%** while outperforming LIANA+ and SpatialDM on real MERFISH and Visium co-localization (**3–4%** unrelated calls vs **100%** planted detection).
+- **Finds both rising and falling responses:** Detects inhibitory targets (**93%** MERFISH, **64%** Visium) and target-free responses across all genes, scaling 16 pairs on 640,000 cells in **4.2 minutes** and 16-section cohorts of 175,000 cells in **7 minutes**.
 
 ## Tissue Maps & Non-Convex Geometry
 
@@ -40,7 +47,7 @@ model = solstice.SOLSTICE(device="auto")
 adata = model.fit_anndata(
     adata,
     spatial_key="spatial",
-    find_svgs=True,
+    run_svgs=True,
 )
 domains = adata.obs["solstice_domain"]
 
@@ -50,9 +57,10 @@ unseen = model.transform_anndata(unseen_adata, spatial_key="spatial")
 # Or pass a .pbx spatial file or HTTPS URL directly (zero extra dependencies)
 domains = model.fit("tissue.pbx")
 svgs = solstice.find_svgs("tissue.pbx")
+sig = solstice.find_signaling("tissue.pbx", lr_pairs=[("LigandA", "ReceptorB")])
 ```
 
-For raw NumPy arrays and SciPy sparse matrices, pass `(X, coords)` directly to `model.fit(X, coords)`, `model.transform(X_new, coords_new)`, `model.find_svgs(X, coords)`, and `model.find_signaling(X, coords, lr_pairs)`.
+For raw NumPy arrays and SciPy sparse matrices, pass `(X, coords)` directly to `model.fit(X, coords)`, `model.transform(X_new, coords_new)`, `model.find_svgs(X, coords)`, and `model.find_signaling(X, lr_pairs)`.
 
 ## How It Works
 
@@ -61,8 +69,8 @@ SOLSTICE builds an intrinsic coordinate frame and cellular neighborhood graph fr
 ## Limitations & Tradeoffs
 
 - **Correlated random noise:** On pure correlated Gaussian noise with no spatial domains, automatic domain-count selection produces roughly 1 false split per 100 runs.
-- **Large multi-million-cell RAM:** Fitting 2 million cells across 5,000 genes stays under 15 GiB of CPU memory, while smaller real slides stay around 0.6–1.1 GiB.
-- **Zero user tuning knobs:** Eight internal mathematical constants remain documented in source (see [CHANGELOG.md](CHANGELOG.md) for the full audit history and earlier release benchmarks).
+- **Signaling memory, range & flipping slopes:** Large signaling runs use more memory (~21 GB at 640,000 cells), long ligand ranges compress modestly (~1.5x), and spatially flipping receptor slopes still trigger 8–19% false calls at p < 0.05.
+- **Zero user tuning knobs:** Seven internal mathematical constants remain documented in source (see [CHANGELOG.md](CHANGELOG.md) for the full audit history and earlier release benchmarks).
 
 ## Citation & License
 

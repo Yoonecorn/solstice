@@ -508,8 +508,7 @@ def recover_exact_counts(
     return None, {"verified": False, "log1p": inf1, "linear": inf2}
 
 
-from scipy.special import gammaincc, ndtr
-from scipy.stats import chi2, norm
+from scipy.special import gammaincc
 
 try:
     import torch as _torch
@@ -629,61 +628,6 @@ def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray, device: str = "cpu"):
 
 
 
-def ols_orth_residual(W: np.ndarray, Y: np.ndarray, device: str = "cpu"):
-    """Exact alpha=0 OLS orthogonal projection Y - W Beta via p x p Gram eigendecomposition (exact FWL)."""
-    N = W.shape[0]
-    Y2 = Y[:, None].astype(np.float64) if Y.ndim == 1 else np.asarray(Y, dtype=np.float64)
-    W_arr = np.asarray(W, dtype=np.float64)
-    col_sc = np.sqrt(np.mean(W_arr ** 2, axis=0))
-    keep_c = col_sc > 1e-12
-    if np.any(keep_c):
-        Ws = W_arr[:, keep_c] / col_sc[keep_c][None, :]
-        Wa = np.hstack([np.ones((N, 1), dtype=np.float64), Ws])
-    else:
-        Wa = np.ones((N, 1), dtype=np.float64)
-
-    use_gpu = (
-        device == "cuda"
-        and N >= 30_000
-        and _HAS_TORCH
-        and _torch.cuda.is_available()
-        and (N * Wa.shape[1] * 4 <= 1_000_000_000)
-    )
-    if use_gpu:
-        Wa_t = _torch.from_numpy(np.ascontiguousarray(Wa, dtype=np.float32)).cuda()
-        G_mat = (Wa_t.T @ Wa_t).to(_torch.float64).cpu().numpy()
-        c_blk = max(16, min(Y2.shape[1], int(150_000_000 // max(N, 1))))
-        WtY = np.empty((Wa.shape[1], Y2.shape[1]), dtype=np.float64)
-        for j0 in range(0, Y2.shape[1], c_blk):
-            j1 = min(Y2.shape[1], j0 + c_blk)
-            Yb_t = _torch.from_numpy(np.ascontiguousarray(Y2[:, j0:j1], dtype=np.float32)).cuda()
-            WtY[:, j0:j1] = (Wa_t.T @ Yb_t).to(_torch.float64).cpu().numpy()
-            del Yb_t
-    else:
-        G_mat = Wa.T @ Wa
-        WtY = Wa.T @ Y2
-
-    s2, V = np.linalg.eigh(G_mat)
-    s2_max = max(float(s2[-1]), 1e-12)
-    pos = s2 > (s2_max * 1e-12)
-    s2 = s2[pos]
-    V = V[:, pos]
-    Beta = V @ ((V.T @ WtY) / s2[:, None])
-
-    if use_gpu:
-        Y_hat = np.empty_like(Y2, dtype=np.float64)
-        for j0 in range(0, Y2.shape[1], c_blk):
-            j1 = min(Y2.shape[1], j0 + c_blk)
-            Y_hat[:, j0:j1] = (Wa_t @ _torch.from_numpy(Beta[:, j0:j1].astype(np.float32)).cuda()).cpu().numpy().astype(np.float64)
-        del Wa_t
-    else:
-        Y_hat = Wa @ Beta
-    R = Y2 - Y_hat
-    if Y.ndim == 1:
-        return R[:, 0], Y_hat[:, 0]
-    return R, Y_hat
-
-
 def acat_combine(pvals: np.ndarray, weights: np.ndarray | None = None, axis: int = -1) -> np.ndarray:
     """Liu & Xie (2020) weighted Cauchy Combination Test with asymptotic small-p branch."""
     p = np.asarray(pvals, dtype=np.float64)
@@ -715,44 +659,6 @@ def bh_fdr(pvals: np.ndarray) -> np.ndarray:
     out = np.empty_like(q)
     out[order] = q
     return out
-
-
-def satterthwaite_chi2_pvalue(Q: float, tr1: float, tr2_eff: float) -> float:
-    """Satterthwaite-Welch generalized chi^2 tail probability (Var = 2 * tr2_eff)."""
-    if tr1 <= 1e-15 or tr2_eff <= 1e-15:
-        return 1.0
-    a = tr2_eff / tr1
-    df = (tr1 ** 2) / tr2_eff
-    return float(chi2.sf(max(Q, 0.0) / max(a, 1e-15), df=max(df, 1e-3)))
-
-
-def gkf_exact_metric_pvalue(
-    z_max: float, L_top: float, measure: float, boundary_measure: float, ndim: int = 2, two_sided: bool = True
-) -> float:
-    """Smooth Expected-Euler-Characteristic (Adler-Taylor GKF) excursion probability in native 2D or 3D."""
-    u = abs(float(z_max))
-    L0 = 1.0
-    if ndim == 3:
-        L3 = max(float(L_top), 1.0)
-        scale = (L3 / max(measure, 1e-12)) ** (1.0 / 3.0)
-        L2 = 0.5 * boundary_measure * (scale ** 2)
-        L1 = 2.0 * (L3 ** (1.0 / 3.0))
-        p1 = (
-            L0 * float(norm.sf(u))
-            + (L1 / (2.0 * np.pi)) * np.exp(-0.5 * u * u)
-            + (L2 / ((2.0 * np.pi) ** 1.5)) * u * np.exp(-0.5 * u * u)
-            + (L3 / ((2.0 * np.pi) ** 2.0)) * max(u * u - 1.0, 0.0) * np.exp(-0.5 * u * u)
-        )
-    else:
-        L2 = max(float(L_top), 1.0)
-        L1 = 0.5 * boundary_measure * np.sqrt(L2 / max(measure, 1e-12))
-        p1 = (
-            L0 * float(norm.sf(u))
-            + (L1 / (2.0 * np.pi)) * np.exp(-0.5 * u * u)
-            + (L2 / ((2.0 * np.pi) ** 1.5)) * u * np.exp(-0.5 * u * u)
-        )
-    p = 2.0 * p1 if two_sided else p1
-    return float(np.clip(p, 1e-300, 1.0 - 1e-4))
 
 
 def fit_binary_iv_cloglog_chunk(
@@ -872,45 +778,6 @@ def liu_tang_zhang_chi2_pvalues(
     skewness = np.maximum(third[ok] / sd ** 3, 2.0 * sd / m)                  # of a sum of squares at least 2 deviations / mean
     shape = np.maximum(4.0 / skewness ** 2, 0.5)
     out[ok] = np.clip(gammaincc(shape, np.maximum((q - m) / (0.5 * skewness * sd) + shape, 0.0)), 1e-300, 1.0)
-    return out
-
-
-def gkf_exact_metric_pvalues_vec(
-    z_max_arr: np.ndarray,
-    L_top: float,
-    measure: float,
-    boundary_measure: float,
-    ndim: int = 2,
-    two_sided: bool = True,
-    valid_mask: np.ndarray | None = None,
-) -> np.ndarray:
-    """Vectorized Expected-Euler-Characteristic (Adler-Taylor GKF) excursion probabilities in 2D or 3D."""
-    u = np.abs(np.asarray(z_max_arr, dtype=np.float64))
-    e_u = np.exp(-0.5 * u * u)
-    sf_u = ndtr(-u)
-    if ndim == 3:
-        L3 = max(float(L_top), 1.0)
-        scale = (L3 / max(measure, 1e-12)) ** (1.0 / 3.0)
-        L2 = 0.5 * boundary_measure * (scale ** 2)
-        L1 = 2.0 * (L3 ** (1.0 / 3.0))
-        p1 = (
-            sf_u
-            + (L1 / (2.0 * np.pi)) * e_u
-            + (L2 / ((2.0 * np.pi) ** 1.5)) * u * e_u
-            + (L3 / ((2.0 * np.pi) ** 2.0)) * np.maximum(u * u - 1.0, 0.0) * e_u
-        )
-    else:
-        L2 = max(float(L_top), 1.0)
-        L1 = 0.5 * boundary_measure * np.sqrt(L2 / max(measure, 1e-12))
-        p1 = (
-            sf_u
-            + (L1 / (2.0 * np.pi)) * e_u
-            + (L2 / ((2.0 * np.pi) ** 1.5)) * u * e_u
-        )
-    p = 2.0 * p1 if two_sided else p1
-    out = np.clip(p, 1e-300, 1.0 - 1e-4)
-    if valid_mask is not None:
-        out = np.where(np.asarray(valid_mask, dtype=bool), out, 1.0)
     return out
 
 

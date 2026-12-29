@@ -11,7 +11,7 @@ from .canonical import is_binary_count_matrix, is_raw_integer_counts, recover_ex
 from .geometry import SpatialComplex
 from .domains import DomainModel, DomainResult
 from .svg import find_svgs, SVGResult
-from .ccc import find_signaling, CCCResult
+from .signaling import find_signaling, CCCResult
 from ._pbx import PbxReader, is_pbx_source, load_pbx
 
 _is_raw_integer_counts = is_raw_integer_counts
@@ -215,10 +215,6 @@ class SOLSTICE:
         domains: np.ndarray | None = None,
         gene_names: list[str] | np.ndarray | None = None,
         samples: np.ndarray | None = None,
-        prior_free: bool = False,
-        include_nonlinear: bool = True,
-        discover_downstream_program: bool = True,
-        test_born_shadowing: bool = False,
     ) -> CCCResult:
         pbx_new_slide = False
         if is_pbx_source(X):
@@ -244,15 +240,7 @@ class SOLSTICE:
             dec = self.complex_
             dom = domains if domains is not None else self.domain_result_.domains
         gnames = gene_names if gene_names is not None else self.gene_names_
-        return find_signaling(
-            dec, X, dom, lr_pairs,
-            gene_names=gnames,
-            prior_free=prior_free,
-            include_nonlinear=include_nonlinear,
-            discover_downstream_program=discover_downstream_program,
-            test_born_shadowing=test_born_shadowing,
-            seed=self.seed,
-        )
+        return find_signaling(dec, X, dom, lr_pairs, gene_names=gnames)
 
     def fit_anndata(
         self,
@@ -262,9 +250,6 @@ class SOLSTICE:
         n_domains: int | None = None,
         run_svgs: bool = True,
         lr_pairs: list[dict | tuple] | None = None,
-        prior_free: bool = True,
-        include_nonlinear: bool = True,
-        discover_downstream_program: bool = True,
         normalize: bool | None = None,
         auto_normalize: bool | None = None,
         batch_genes: int | None = None,
@@ -370,16 +355,8 @@ class SOLSTICE:
                     req.extend([v for v in vals if isinstance(v, str)])
                 if req and any(v not in var_set for v in req) and all(v in sym_set for v in req):
                     ccc_gnames = sym_arr
-            ccc = self.find_signaling(
-                X_ccc, lr_pairs,
-                gene_names=ccc_gnames,
-                prior_free=prior_free,
-                include_nonlinear=include_nonlinear,
-                discover_downstream_program=discover_downstream_program,
-            )
-            adata.uns["solstice_ccc"] = ccc.table
-            if ccc.downstream_matrix is not None:
-                adata.uns["solstice_ccc_downstream"] = ccc.downstream_matrix
+            signaling = self.find_signaling(X_ccc, lr_pairs, gene_names=ccc_gnames)
+            adata.uns["solstice_ccc"], adata.uns["solstice_ccc_responses"] = signaling.table, signaling.responses
         return adata
 
     def transform_anndata(

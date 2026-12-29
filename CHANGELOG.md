@@ -2,6 +2,13 @@
 
 All notable changes to SOLSTICE are documented in this file.
 
+## v0.24.0 (2026-12-29)
+
+- **Signaling rebuilt from first principles (`signaling.py`, 1,312 lines replacing `ccc.py` + `coloc_m1.py`, retiring `w_lo` 8 -> 7 open cliffs):** Compares cells alike in kind, state, depth, surroundings, and place with split-gene cross-fitting (`p_val`, `ligand_p_val`, `spread_p_val`, `coloc_p_val` + `t_stat`, `effect_r`, `length_scale`), preserving a backward-compatible `solstice.ccc` shim and full `.pbx` spatial ingestion (both positional `find_signaling(pbx, lr_pairs)` and keyword). Cuts multi-type null FPs 22–30% -> 2–6% (p < 0.05) and 5–12% -> 0.1% (p < 0.001), lifts MERFISH/Visium falling-target recall 0%/2% -> 93%/64% and target-free rising recall 22%/7% -> 61%/18%, speeds 16 pairs on 640k cells 800 s -> 251 s (16-section 175k cohorts >10 h -> 7 min), and leads LIANA+/SpatialDM on co-localization (3%/4% unrelated vs 100%/100% planted).
+- **Exact `FineStep.apply` self-transform replay (`fine.py`):** Passes symmetrized `t.W = (0.5 * (W + W.T)).tocsr()` to `settle()` and `_posteriors()` in `FineStep.apply`, restoring literal 0.0 confidence and `edge_integrity` discrepancy on `transform(X, coords)` with 0 change to `fit()`.
+- **RFC-1951 `.pbx` deflate ceiling (`_pbx.py`):** Enforces the exact RFC-1951 1,032x expansion ceiling (`1032 * len(data)`) and catches `zlib.error` into `PbxError` on `CODEC_DEFLATE` payloads (including empty buffers).
+- **Honest tradeoffs:** Peak signaling RAM rises at 160k/640k (4.8 -> 6.2 GB / 16.9 -> 20.8 GB), long ligand ranges compress ~1.5x (7.8 vs 12 cell distances), spatially flipping receptor slopes call 8–19% at p < 0.05 (down from 38–76%), zero-mean bistable switching moves cleanly from mean-shift `p_val` to `spread_p_val` (100% detected), and the signaling table replaces legacy `spec_coloc_*`/`w_het`/`prior_free` flags.
+
 ## v0.23.0 (2026-12-28)
 
 - **Zero-dependency PBX v1 (`.pbx`) spatial ingestion (`_pbx.py`, `anndata_io.py`, `svg.py`, `ccc.py`):** Accept `.pbx` file paths, HTTP(S) Range URLs, or `PbxReader` directly in `SOLSTICE.fit`, `fit_pbx`, `transform`, `find_svgs`, `find_signaling`, `fit_anndata`, `transform_anndata`, and standalone `solstice.find_svgs` / `find_signaling` with full CRC-32 verification, optional `zstandard` / `panbiota_atlas` acceleration, and pure-stdlib deflate-raw gene-shard fallback (0 new mandatory dependencies; 0-ULP bit-exact parity on 36.5k Xenium and 44.7k CosMx spatial `.pbx` files).

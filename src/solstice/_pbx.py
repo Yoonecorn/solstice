@@ -84,7 +84,12 @@ def _decompress(data: bytes, codec: int, raw_size: int) -> bytes:
     if codec == CODEC_NONE:
         out = bytes(data)
     elif codec == CODEC_DEFLATE:
-        out = zlib.decompress(data, -15, raw_size or 1)
+        if raw_size < 0 or (raw_size > 0 and raw_size > 1032 * len(data)):
+            raise PbxError(f"Deflate raw_size {raw_size} exceeds RFC-1951 1032x expansion ceiling for {len(data)} compressed bytes")
+        try:
+            out = zlib.decompress(data, -15, raw_size or 1)
+        except zlib.error as exc:
+            raise PbxError(f"Corrupt deflate payload: {exc}") from exc
     elif codec == CODEC_ZSTD:
         out = None
         try:
