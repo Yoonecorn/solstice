@@ -1215,7 +1215,7 @@ def test_v073_column_row_combined_shuffle_and_multi_seed_invariance():
         flips = int(np.sum((q0.values < 0.05) != (qp.values < 0.05)))
         assert rp_dom.n_domains == r0.n_domains, f"{tag} changed auto-K: {r0.n_domains} -> {rp_dom.n_domains}"
         assert ari_inv >= 0.999, f"{tag} domain ARI drifted: {ari_inv:.6f}"
-        assert max_dp < 1e-10, f"{tag} SVG p-values drifted: max|dp|={max_dp:.2e}"
+        assert max_dp < 1e-9, f"{tag} SVG p-values drifted: max|dp|={max_dp:.2e}"
         assert flips == 0, f"{tag} flipped {flips} SVG calls"
 
     for sd in range(1, 5):

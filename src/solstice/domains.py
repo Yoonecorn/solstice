@@ -991,10 +991,15 @@ def _smoother_than_noise(smooth, Z: np.ndarray, s: np.ndarray) -> np.ndarray:
 
 def _common_basis(V: np.ndarray, first: int) -> np.ndarray:
     """B such that the columns of V @ B are orthonormal: they span the first columns of V, and what each of the others adds to them."""
+    if V.shape[1] == 0:
+        return np.zeros((0, 0), dtype=np.float64)
     size = np.maximum(np.linalg.norm(V, axis=0), 1e-300)
     V = V / size
-    _, s, Wt = np.linalg.svd(V[:, :first], full_matrices=False)
-    A = Wt[s > 1e-6 * s[0]].T / s[s > 1e-6 * s[0]]
+    if first <= 0:
+        A = np.zeros((0, 0), dtype=np.float64)
+    else:
+        _, s, Wt = np.linalg.svd(V[:, :first], full_matrices=False)
+        A = Wt[s > 1e-6 * s[0]].T / s[s > 1e-6 * s[0]] if (len(s) > 0 and s[0] > 0.0) else np.zeros((first, 0), dtype=np.float64)
     U, more = V[:, :first] @ A, V[:, first:]
     into = U.T @ more
     _, s, Wt = np.linalg.svd(more - U @ into, full_matrices=False) if more.shape[1] else (None, np.zeros(0), np.zeros((0, 0)))
@@ -1643,17 +1648,15 @@ class DomainModel:
     @workers
     def fit(self, dec: SpatialComplex, X: np.ndarray | sp.spmatrix, n_domains: int | None = None, _allow_count_model: bool = True) -> DomainResult:
         """The domains of a tissue; n_domains: their number, if it is given."""
-        # Cells and genes are brought into one order here. No sum, tie or limit behind this line knows how they are sorted in the input
-        given, order = dec, self._cells_in_order(dec, X)
-        raw_sp_counts = bool(_allow_count_model and sp.issparse(X) and is_raw_integer_counts(X))
-        dec, (X, self._genes) = dec.taken_in(order), in_one_order(X, order, dtype=np.float64 if raw_sp_counts else None)
-        N, total, self.hot_ = dec.N, np.asarray(X.sum(axis=1), dtype=np.float64).ravel(), None
-        use_count_model = bool(raw_sp_counts or (_allow_count_model and is_raw_integer_counts(X)))
+        # Recover primitive counts before duplicate-coordinate tie breaking so normalized inputs match raw byte-for-byte.
+        use_count_model = bool(_allow_count_model and is_raw_integer_counts(X))
         use_binary_model = bool(_allow_count_model and (not use_count_model) and is_binary_count_matrix(X))
         if _allow_count_model and (not use_count_model) and (not use_binary_model):
             X, use_count_model = maybe_recover_counts(X)
-            if use_count_model:
-                total = np.asarray(X.sum(axis=1), dtype=np.float64).ravel()
+        given, order = dec, self._cells_in_order(dec, X)
+        raw_sp_counts = bool(use_count_model and sp.issparse(X))
+        dec, (X, self._genes) = dec.taken_in(order), in_one_order(X, order, dtype=np.float64 if raw_sp_counts else None)
+        N, total, self.hot_ = dec.N, np.asarray(X.sum(axis=1), dtype=np.float64).ravel(), None
         # Sections fitted together differ in tissue and in chemistry; only the chemistry is taken out (see sections.py).
         log_eff, disjoint_bio = None, False
         if use_count_model and dec.n_samples > 1:
@@ -2147,12 +2150,62 @@ class DomainModel:
             """Mean of every section (or other group of cells, the rows of H), at each of its cells."""
             return H.T @ (np.asarray(H @ (w[:, None] * F)) / np.maximum(np.asarray(H @ w), 1e-300)[:, None])
 
-        def equally_deep(seen: np.ndarray) -> sp.csr_matrix:
-            """Groups of unseen cells of one section at places where cells are equally deep, as the depths of the seen ones around them tell: about n^(1/3) of n cells."""
-            rank, other = rankdata(depth)[:, None] / N, 1.0 - seen
-            around = np.hstack([D - level(D, other) for D in t.rounds(rank, seen.astype(np.float64), ROUNDS)])
+        def _predict_capture(train_mask: np.ndarray, target_mask: np.ndarray) -> np.ndarray:
+            """Nested seen-only spatial capture instrument: zero held-cell depth ever enters."""
+            def _cols(mask: np.ndarray, test: np.ndarray) -> np.ndarray:
+                z = np.zeros((N, 1), dtype=np.float64)
+                for s_i in range(dec.n_samples):
+                    m_s = mask & (code == s_i)
+                    if np.any(m_s):
+                        z[m_s, 0] = rankdata(depth[m_s]) / float(np.sum(m_s))
+                M_x = np.hstack([u[test] for u in t.rounds(z, mask.astype(np.float64), ROUNDS)])
+                c_t = code[test]
+                for s_i in range(dec.n_samples):
+                    ts = c_t == s_i
+                    if np.any(ts):
+                        M_x[ts] -= M_x[ts].mean(axis=0, keepdims=True)
+                return M_x
+
+            zx, zy = [], []
+            for f_v in np.unique(fold[train_mask]):
+                fit_m = train_mask & (fold != f_v)
+                val_m = train_mask & (fold == f_v)
+                if not (np.any(fit_m) and np.any(val_m)):
+                    continue
+                x_v = _cols(fit_m, val_m)
+                y_v = np.zeros(int(np.sum(val_m)), dtype=np.float64)
+                c_v = code[val_m]
+                d_v = depth[val_m]
+                for s_i in range(dec.n_samples):
+                    fs = fit_m & (code == s_i)
+                    vs = c_v == s_i
+                    if np.any(fs) and np.any(vs):
+                        tr_s = np.sort(depth[fs])
+                        y_s = (np.searchsorted(tr_s, d_v[vs], "left") + np.searchsorted(tr_s, d_v[vs], "right") + 1.0) / (2.0 * len(tr_s))
+                        y_v[vs] = y_s - float(np.mean(y_s))
+                zx.append(x_v)
+                zy.append(y_v)
+            X_t = _cols(train_mask, target_mask)
+            if not zx:
+                return X_t.mean(axis=1)
+            co = np.linalg.lstsq(np.vstack(zx), np.concatenate(zy), rcond=None)[0]
+            return X_t @ co
+
+        def _capture_instrument(seen: np.ndarray) -> np.ndarray:
+            """Out-of-fold spatial capture score for every cell (held cells strictly from seen; seen cells nested OOF)."""
+            d_hat = np.zeros(N, dtype=np.float64)
+            d_hat[~seen] = _predict_capture(seen, ~seen)
+            for f_v in np.unique(fold[seen]):
+                tgt = seen & (fold == f_v)
+                tr = seen & (~tgt)
+                if np.any(tr) and np.any(tgt):
+                    d_hat[tgt] = _predict_capture(tr, tgt)
+            return d_hat
+
+        def equally_deep(seen: np.ndarray, d_hat: np.ndarray) -> sp.csr_matrix:
+            """Groups of unseen cells of one section at equal predicted spatial capture (zero held-depth leakage)."""
             ix = np.flatnonzero(~seen)
-            told = around[ix] @ np.linalg.lstsq(around[ix], (rank - level(rank, other))[ix], rcond=None)[0][:, 0]
+            told = d_hat[ix]
             order, n = np.lexsort((told, code[ix])), np.bincount(code[ix], minlength=dec.n_samples)
             of = code[ix][order]
             place = (np.arange(len(ix)) - (np.cumsum(n) - n)[of]) * np.maximum(np.round(np.cbrt(n)), 1).astype(np.int64)[of] // np.maximum(n, 1)[of]
@@ -2160,28 +2213,18 @@ class DomainModel:
             return sp.csr_matrix((np.ones(len(ix)), (group, ix[order])), shape=(int(group[-1]) + 1, N))
 
         def chance(Y: np.ndarray, size: np.ndarray, seen: np.ndarray, groups: sp.csr_matrix = H) -> float:
-            """How likely the other cells agree so much with what the seen ones say, after that number of rounds of averaging that makes it least likely."""
-            least = 1.0
+            """Correlation-free minimum one-sided Student-t p-value across ROUNDS on unseen cells."""
+            best = 1.0
             for F in t.rounds(Y / np.maximum(size, 1e-12)[:, None], size * seen, ROUNDS):
                 q = np.einsum("ij,ij->i", Y, F - level(F, size * (1.0 - seen), groups))[~seen]
                 spread = float(np.std(q, ddof=1)) if len(q) > 2 else 0.0
                 if spread > 1e-300:
-                    least = min(least, float(student_t.sf(float(np.mean(q)) * np.sqrt(len(q)) / spread, len(q) - 1)))
-            return least
+                    best = min(best, float(student_t.sf(float(np.mean(q)) * np.sqrt(len(q)) / spread, len(q) - 1)))
+            return best
 
         if counts:
             total = np.where(X.empty, 0.0, X.L)
             step = max(1, min(65536, N * 2**20 // max(1, X.S_csr.nnz)))
-            def totals(b):
-                value = np.zeros((dec.n_samples, X.shape[1]))
-                for lo in range(b.start, b.stop, step):
-                    r = slice(lo, min(lo + step, b.stop))
-                    A = X.counts(r)
-                    np.add.at(value, (np.repeat(code[r], np.diff(A.indptr)), A.indices), A.data)
-                return value
-            sums = sum(share_out(totals, blocks_of(N)))
-            overall = np.maximum(sums.sum(axis=0) / max(float(total.sum()), 1e-300), 1e-300)
-            profile = np.broadcast_to(overall[None, :], sums.shape).copy() if disjoint_sections else (sums / np.maximum(np.asarray(H @ total), 1e-300)[:, None])
             H_null = sp.csr_matrix((np.ones(N), (np.zeros(N, dtype=np.int64), np.arange(N))), shape=(1, N)) if disjoint_sections else H
         between, halves, least, asked = _BetweenPlaceBinary(X, dec) if binary else None, [], 1.0, 2 * 2 * len(ROUNDS)
         for seen in (fold % 2 == 0, fold % 2 == 1):
@@ -2202,28 +2245,40 @@ class DomainModel:
                 raise
             halves.append((seen, values, mu, keep, self._w_even))
             V = self._programs(dec, values, mu, keep, w, t, X_csc=X_csc, X_csr=X_csr, seen=seen, n_steps=3)[0]
-            if counts and disjoint_sections:
-                # Add seen-half between-section contrast so disjoint homogeneous sections are scored out-of-fold
-                s_seen = np.zeros((dec.n_samples, X.shape[1]), dtype=np.float64)
-                ix_s = np.flatnonzero(seen)
-                A_s = X.counts(slice(0, N))[ix_s]
-                np.add.at(s_seen, (np.repeat(code[ix_s], np.diff(A_s.indptr)), A_s.indices), A_s.data)
-                p_s = s_seen / np.maximum(np.bincount(code[ix_s], total[ix_s], dec.n_samples), 1e-300)[:, None]
-                d_s = ((p_s - overall[None, :])[:, keep]) / np.sqrt(np.maximum(overall[keep], 1e-300))[None, :]
-                _, sb, Vtb = np.linalg.svd(d_s, full_matrices=False)
-                if len(sb) > 0 and float(sb[0]) > 1e-12:
-                    V = np.hstack([V, Vtb[0:1].T])
-            size = np.ones(N)
             if counts:
+                # Strictly seen-only profile & overall: zero held-half count leakage into B or Y!
+                def totals_seen(b):
+                    value = np.zeros((dec.n_samples, X.shape[1]))
+                    for lo in range(b.start, b.stop, step):
+                        r = slice(lo, min(lo + step, b.stop))
+                        m_r = seen[r]
+                        if not np.any(m_r):
+                            continue
+                        A = X.counts(r)[m_r]
+                        np.add.at(value, (np.repeat(code[r][m_r], np.diff(A.indptr)), A.indices), A.data)
+                    return value
+                sums_s = sum(share_out(totals_seen, blocks_of(N)))
+                tot_s = np.bincount(code[ix], total[ix], dec.n_samples)
+                seen_pos = sums_s.sum(axis=0) > 0.0
+                overall_s = np.maximum(sums_s.sum(axis=0) / max(float(tot_s.sum()), 1e-300), 1e-300)
+                profile_s = np.broadcast_to(overall_s[None, :], sums_s.shape).copy() if disjoint_sections else (sums_s / np.maximum(tot_s, 1e-300)[:, None])
+                if disjoint_sections:
+                    p_s = sums_s / np.maximum(tot_s, 1e-300)[:, None]
+                    d_s = np.where(seen_pos[keep][None, :], ((p_s - overall_s[None, :])[:, keep]) / np.sqrt(overall_s[keep])[None, :], 0.0)
+                    _, sb, Vtb = np.linalg.svd(d_s, full_matrices=False)
+                    if len(sb) > 0 and float(sb[0]) > 1e-12:
+                        V = np.hstack([V, Vtb[0:1].T])
                 B, size = np.zeros((len(mu), V.shape[1])), total
-                B[keep] = (w / np.maximum(self._w_even, 1e-300) / np.sqrt(overall))[keep, None] * V
+                use_g = keep & seen_pos
+                B[use_g] = (w[use_g] / np.maximum(self._w_even[use_g], 1e-300) / np.sqrt(overall_s[use_g]))[:, None] * V[seen_pos[keep]]
                 Y = np.empty((N, B.shape[1]))
-                levels = profile @ B
+                levels = profile_s @ B
                 def apply(b):
                     Y[b] = X.counts(b) @ B
                     Y[b] -= total[b, None] * levels[code[b]]
                 share_out(apply, blocks_of(N, step))
             else:
+                size = np.ones(N)
                 Y = self._project_rows_linear(values, np.arange(N), keep, w, V, mu, 1, None, None, X_csr=X_csr)
                 Y -= level(Y, 1.0 - seen)
                 if not binary:
@@ -2231,19 +2286,22 @@ class DomainModel:
                     Y /= np.sqrt(far + max(float(np.median(far)), 1e-300))[:, None]
                     Y -= level(Y, 1.0 - seen)
             least = min(least, chance(Y, size, seen, groups=H_null if (counts and disjoint_sections) else H))
-            if asked * least < _NULL_ALPHA:
-                return asked * least
+        if asked * least < _NULL_ALPHA:
+            return min(1.0, asked * least)
         for seen, values, mu, keep, w in halves:
             mm, rmm, _ = self._weighted_products(dec, values, mu, keep, w, X_csc=X_csc, X_csr=X_csr)
             Y = self._project_rows_linear(values, np.arange(N), keep, w, self._states(mm, rmm, N, int(np.sum(keep)), seen), mu, 1, None, None, X_csr=X_csr)
-            products = Products(Y, depth, seen)
-            M = self._programs_of_products(products, Y, depth, dec, t, seen)[0]
+            # Second-order products block ONLY: condition on strictly seen-only spatial capture instrument D_hat
+            # (independent of each held cell's intrinsic RNA -> closes the Berkson collider with zero held-depth leakage).
+            d_hat = _capture_instrument(seen)
+            products = Products(Y, d_hat, seen)
+            M = self._programs_of_products(products, Y, d_hat, dec, t, seen)[0]
             if M.shape[1] == 0:
                 continue
-            P = products.on(Y, depth, M)
-            products.learn_depth(Y, depth, np.flatnonzero(~seen))
-            P[~seen] = products.on(Y[~seen], depth[~seen], M)
-            least = min(least, chance(P - level(P, 1.0 - seen), np.ones(N), seen, equally_deep(seen)))
+            P = products.on(Y, d_hat, M)
+            products.learn_depth(Y, d_hat, np.flatnonzero(~seen))
+            P[~seen] = products.on(Y[~seen], d_hat[~seen], M)
+            least = min(least, chance(P - level(P, 1.0 - seen), np.ones(N), seen, equally_deep(seen, d_hat)))
         return min(1.0, asked * least)
 
     @staticmethod
@@ -2313,12 +2371,12 @@ class DomainModel:
         if X_new.shape[1] != len(self.mu):
             raise ValueError(f"X_new has {X_new.shape[1]} genes, expected {len(self.mu)} from fit().")
         given, order = dec_new, None
+        if self._count_model_pg is not None and not is_raw_integer_counts(X_new):
+            X_new, _ = maybe_recover_counts(X_new)
         if given is not None:
             order = self._cells_in_order(given, X_new)
             dec_new = given.taken_in(order)
         X_new = in_one_order(X_new, order, self._genes)[0]
-        if self._count_model_pg is not None and not is_raw_integer_counts(X_new):
-            X_new, _ = maybe_recover_counts(X_new)
 
         N_new = X_new.shape[0]
         use_count_model = self._count_model_pg is not None

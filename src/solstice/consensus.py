@@ -309,12 +309,28 @@ class Consensus:
         del distance
         tree = linkage(short, method="average")
         most = len(np.unique(M, axis=0))
-        for k in range(min(self.k, most), most + 1):              # a branch that no cell agrees with most is no domain: then the next branch counts
-            table = _means(M, branches(tree, k))
-            size = np.bincount((M @ table.T).argmax(axis=1), minlength=k)
-            if np.count_nonzero(size) >= min(self.k, most):
+        own = np.arange(len(M))
+        target_k = min(self.k, most)
+        found_lso = False
+        for k in range(target_k, most + 1):                        # a 1-cell singleton cannot vote for itself to steal a domain slot
+            br = branches(tree, k)
+            cnt = np.bincount(br, minlength=k)
+            table = _means(M, br)
+            sim = M @ table.T
+            sim[own, br] = np.where(cnt[br] > 1, sim[own, br], -np.inf)
+            valid = np.any(np.isfinite(sim), axis=1)
+            size = np.bincount(sim[valid].argmax(axis=1), minlength=k) if np.any(valid) else np.zeros(k, dtype=np.int64)
+            if np.count_nonzero(size) >= target_k:
+                self.table = table[np.sort(np.argsort(-size, kind="stable")[:target_k])]
+                found_lso = True
                 break
-        self.table = table[np.sort(np.argsort(-size, kind="stable")[: min(self.k, most)])]
+        if not found_lso:
+            for k in range(target_k, most + 1):
+                table = _means(M, branches(tree, k))
+                size = np.bincount((M @ table.T).argmax(axis=1), minlength=k)
+                if np.count_nonzero(size) >= target_k:
+                    break
+            self.table = table[np.sort(np.argsort(-size, kind="stable")[:target_k])]
 
     def predict(self, t: Neighbourhood, Z: np.ndarray, weight: np.ndarray | None) -> tuple[np.ndarray, sp.csr_matrix | None]:
         """For every cell of a tissue the share of the maps that keep it with the cells of each domain, and its group in every map."""

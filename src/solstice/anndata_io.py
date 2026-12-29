@@ -2,6 +2,7 @@
 High-level SOLSTICE estimator and seamless AnnData / Scanpy interface (multi-sample & flagship-scale ready).
 """
 from __future__ import annotations
+import os
 import warnings
 import numpy as np
 import pandas as pd
@@ -11,6 +12,7 @@ from .geometry import SpatialComplex
 from .domains import DomainModel, DomainResult
 from .svg import find_svgs, SVGResult
 from .ccc import find_signaling, CCCResult
+from ._pbx import PbxReader, is_pbx_source, load_pbx
 
 _is_raw_integer_counts = is_raw_integer_counts
 
@@ -82,27 +84,56 @@ class SOLSTICE:
 
     def fit(
         self,
-        X: np.ndarray | sp.spmatrix,
-        coords: np.ndarray,
+        X: np.ndarray | sp.spmatrix | str | os.PathLike | PbxReader,
+        coords: np.ndarray | None = None,
         n_domains: int | None = None,
         gene_names: list[str] | np.ndarray | None = None,
         samples: np.ndarray | None = None,
     ) -> DomainResult:
+        if is_pbx_source(X):
+            X_p, c_p, s_p, g_p = load_pbx(X, require_spatial=(coords is None))
+            X = X_p
+            if coords is None:
+                coords = c_p
+            if samples is None:
+                samples = s_p
+            if gene_names is None:
+                gene_names = g_p
+        if coords is None:
+            raise ValueError("coords is required unless X is a .pbx spatial source.")
         self.complex_ = SpatialComplex(coords, device=self.device, operator=self.operator, samples=samples, seed=self.seed)
         self.domain_model_ = DomainModel(seed=self.seed)
         self.domain_result_ = self.domain_model_.fit(self.complex_, X, n_domains=n_domains)
         self.gene_names_ = np.asarray(gene_names) if gene_names is not None else None
         return self.domain_result_
 
+    def fit_pbx(
+        self,
+        source: str | os.PathLike | PbxReader,
+        n_domains: int | None = None,
+        samples: np.ndarray | None = None,
+    ) -> DomainResult:
+        """Fit SOLSTICE spatial domains directly from a `.pbx` file path, HTTP(S) URL, or `PbxReader`."""
+        return self.fit(source, coords=None, n_domains=n_domains, samples=samples)
+
     def transform(
         self,
-        X_new: np.ndarray | sp.spmatrix,
-        coords_new: np.ndarray,
+        X_new: np.ndarray | sp.spmatrix | str | os.PathLike | PbxReader,
+        coords_new: np.ndarray | None = None,
         samples_new: np.ndarray | None = None,
         center_samples: bool = False,
     ) -> DomainResult:
         if self.domain_model_ is None or not self.domain_model_.fitted:
             raise RuntimeError("Call fit() before transform().")
+        if is_pbx_source(X_new):
+            X_p, c_p, s_p, _ = load_pbx(X_new, require_spatial=(coords_new is None))
+            X_new = X_p
+            if coords_new is None:
+                coords_new = c_p
+            if samples_new is None:
+                samples_new = s_p
+        if coords_new is None:
+            raise ValueError("coords_new is required unless X_new is a .pbx spatial source.")
         c_arr = np.asarray(coords_new, dtype=np.float64)
         min_pts = 5 if (c_arr.ndim == 2 and c_arr.shape[1] >= 3) else 4
         dec_new = (
@@ -111,23 +142,65 @@ class SOLSTICE:
         )
         return self.domain_model_.transform(dec_new, X_new, center_samples=center_samples)
 
+    def _matches_fitted_geometry(self, coords: np.ndarray | None, samples: np.ndarray | None) -> bool:
+        if self.complex_ is None or coords is None:
+            return False
+        c_arr = np.asarray(coords, dtype=np.float64)
+        if c_arr.ndim == 2 and c_arr.shape[1] == 3 and self.complex_.ndim == 2:
+            xy_scale = max(float(np.std(c_arr[:, 0])), float(np.std(c_arr[:, 1])), 1e-300)
+            if float(np.std(c_arr[:, 2])) <= 1e-6 * xy_scale:
+                c_arr = c_arr[:, :2]
+            else:
+                c0 = c_arr - c_arr.mean(axis=0, keepdims=True)
+                ev3, evec3 = np.linalg.eigh(c0.T @ c0)
+                s_val = np.sqrt(np.maximum(ev3[::-1], 0.0))
+                if s_val[0] > 0.0 and s_val[2] <= 1e-6 * s_val[0]:
+                    c_arr = c0 @ evec3[:, [2, 1]]
+        if c_arr.shape != self.complex_.coords.shape or not np.array_equal(c_arr, self.complex_.coords):
+            return False
+        if samples is None:
+            return self.complex_.n_samples == 1
+        s_arr = np.asarray(samples)
+        if s_arr.ndim != 1 or len(s_arr) != self.complex_.N:
+            return False
+        s_codes = np.unique(
+            s_arr.astype(str) if s_arr.dtype.kind in ("O", "U", "S") else s_arr,
+            return_inverse=True,
+        )[1].astype(np.int64)
+        return np.array_equal(s_codes, self.complex_.sample_codes)
+
     def find_svgs(
         self,
-        X: np.ndarray | sp.spmatrix,
+        X: np.ndarray | sp.spmatrix | str | os.PathLike | PbxReader,
         coords: np.ndarray | None = None,
         gene_names: list[str] | np.ndarray | None = None,
         samples: np.ndarray | None = None,
         n_probes: int = 192,
         batch_genes: int | None = None,
     ) -> SVGResult:
+        reuse_fitted = coords is None and self.complex_ is not None
+        if is_pbx_source(X):
+            X_p, c_p, s_p, g_p = load_pbx(X, require_spatial=(coords is None))
+            X = X_p
+            if samples is None:
+                samples = s_p
+            if gene_names is None:
+                gene_names = g_p
+            if coords is None:
+                if self._matches_fitted_geometry(c_p, samples):
+                    reuse_fitted = True
+                else:
+                    coords = c_p
+                    reuse_fitted = False
         if coords is not None:
             dec = SpatialComplex(coords, device=self.device, operator=self.operator, samples=samples, seed=self.seed)
-            self.complex_ = dec
+            if self.complex_ is None:
+                self.complex_ = dec
         elif self.complex_ is not None:
             dec = self.complex_
         else:
             raise ValueError("Provide coords or call fit() first.")
-        edge_int = self.domain_result_.edge_integrity if (self.domain_result_ is not None and coords is None) else None
+        edge_int = self.domain_result_.edge_integrity if (self.domain_result_ is not None and reuse_fitted) else None
         gnames = gene_names if gene_names is not None else self.gene_names_
         return find_svgs(
             dec, X, gene_names=gnames, edge_integrity=edge_int,
@@ -136,7 +209,7 @@ class SOLSTICE:
 
     def find_signaling(
         self,
-        X: np.ndarray | sp.spmatrix,
+        X: np.ndarray | sp.spmatrix | str | os.PathLike | PbxReader,
         lr_pairs: list[dict | tuple],
         coords: np.ndarray | None = None,
         domains: np.ndarray | None = None,
@@ -147,14 +220,32 @@ class SOLSTICE:
         discover_downstream_program: bool = True,
         test_born_shadowing: bool = False,
     ) -> CCCResult:
+        pbx_new_slide = False
+        if is_pbx_source(X):
+            X_p, c_p, s_p, g_p = load_pbx(X, require_spatial=(coords is None))
+            X = X_p
+            if samples is None:
+                samples = s_p
+            if gene_names is None:
+                gene_names = g_p
+            if coords is None and not self._matches_fitted_geometry(c_p, samples):
+                coords = c_p
+                pbx_new_slide = self.complex_ is not None
         if self.complex_ is None:
             if coords is None:
                 raise ValueError("Provide coords or call fit() first.")
             self.fit(X, coords, gene_names=gene_names, samples=samples)
-        dom = domains if domains is not None else self.domain_result_.domains
+            dec = self.complex_
+            dom = domains if domains is not None else self.domain_result_.domains
+        elif pbx_new_slide or (coords is not None and not self._matches_fitted_geometry(coords, samples)):
+            dec = SpatialComplex(coords, device=self.device, operator=self.operator, samples=samples, seed=self.seed)
+            dom = domains if domains is not None else DomainModel(seed=self.seed).fit(dec, X).domains
+        else:
+            dec = self.complex_
+            dom = domains if domains is not None else self.domain_result_.domains
         gnames = gene_names if gene_names is not None else self.gene_names_
         return find_signaling(
-            self.complex_, X, dom, lr_pairs,
+            dec, X, dom, lr_pairs,
             gene_names=gnames,
             prior_free=prior_free,
             include_nonlinear=include_nonlinear,
@@ -178,7 +269,15 @@ class SOLSTICE:
         auto_normalize: bool | None = None,
         batch_genes: int | None = None,
     ):
-        """Fit SOLSTICE end-to-end on an AnnData object without copying adata metadata (persists exact normalization)."""
+        """Fit SOLSTICE end-to-end on an AnnData object or `.pbx` source without copying metadata (persists exact normalization)."""
+        if is_pbx_source(adata):
+            if isinstance(adata, PbxReader):
+                adata = adata.to_anndata(load_counts=True)
+            else:
+                with PbxReader(adata) as _pbx_r:
+                    adata = _pbx_r.to_anndata(load_counts=True)
+            if sample_key is None and "slice" in adata.obs.columns:
+                sample_key = "slice"
         if spatial_key not in adata.obsm:
             raise KeyError(f"adata.obsm[{spatial_key!r}] not found.")
         coords = np.asarray(adata.obsm[spatial_key], dtype=np.float64)
@@ -257,9 +356,23 @@ class SOLSTICE:
             adata.uns["solstice_meta"]["svg_exposure_rms_log"] = float(svg_res.exposure_rms_log)
 
         if lr_pairs is not None and len(lr_pairs) > 0:
+            ccc_gnames = gene_names
+            if "gene_name" in adata.var.columns:
+                var_set = set(map(str, gene_names))
+                sym_arr = np.asarray(adata.var["gene_name"], dtype=str)
+                sym_set = set(sym_arr.tolist())
+                req = []
+                for it in lr_pairs:
+                    if isinstance(it, dict):
+                        vals = [it.get("L"), it.get("R")] + (list(it.get("targets") or []) if not np.isscalar(it.get("targets")) else [it.get("targets")])
+                    else:
+                        vals = [it[0], it[1]] + (list(it[2]) if len(it) > 2 and it[2] is not None and not np.isscalar(it[2]) else ([it[2]] if len(it) > 2 and it[2] is not None else []))
+                    req.extend([v for v in vals if isinstance(v, str)])
+                if req and any(v not in var_set for v in req) and all(v in sym_set for v in req):
+                    ccc_gnames = sym_arr
             ccc = self.find_signaling(
                 X_ccc, lr_pairs,
-                gene_names=gene_names,
+                gene_names=ccc_gnames,
                 prior_free=prior_free,
                 include_nonlinear=include_nonlinear,
                 discover_downstream_program=discover_downstream_program,
@@ -277,7 +390,15 @@ class SOLSTICE:
         fill_missing_genes: bool = False,
         center_samples: bool = False,
     ):
-        """Exact zero-drift out-of-sample projection onto a new AnnData slide using persisted fit normalization."""
+        """Exact zero-drift out-of-sample projection onto a new AnnData slide or `.pbx` source using persisted fit normalization."""
+        if is_pbx_source(adata_new):
+            if isinstance(adata_new, PbxReader):
+                adata_new = adata_new.to_anndata(load_counts=True)
+            else:
+                with PbxReader(adata_new) as _pbx_r:
+                    adata_new = _pbx_r.to_anndata(load_counts=True)
+            if sample_key is None and "slice" in adata_new.obs.columns:
+                sample_key = "slice"
         if self.gene_names_ is None:
             raise RuntimeError("Call fit_anndata() before transform_anndata().")
         samples_new = None

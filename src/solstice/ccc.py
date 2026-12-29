@@ -23,6 +23,8 @@ v0.9.0 Universal Production Architecture:
   5. Separate Berkson-Free Sender-Receiver Spatial Co-Localization Diagnostic (coloc_p_val / coloc_q_val).
 """
 from __future__ import annotations
+
+import os
 from dataclasses import dataclass
 import numpy as np
 import pandas as pd
@@ -1632,10 +1634,10 @@ def _prepare_sparse_transcriptome_state(
 
 
 def find_signaling(
-    dec: SpatialComplex,
-    X: np.ndarray | sp.spmatrix,
-    domains: np.ndarray,
-    lr_pairs: list[dict | tuple],
+    dec: SpatialComplex | str | os.PathLike,
+    X: np.ndarray | sp.spmatrix | None = None,
+    domains: np.ndarray | None = None,
+    lr_pairs: list[dict | tuple] | None = None,
     gene_names: list[str] | np.ndarray | None = None,
     prior_free: bool = False,
     include_nonlinear: bool = True,
@@ -1644,7 +1646,26 @@ def find_signaling(
     control_neighborhood_composition: bool = True,
     seed: int = 0,
 ) -> CCCResult:
-    """Run confounder-controlled, 3-fold cross-fitted, Woodbury-REML + SPDE-DEC calibrated causal CCC."""
+    """Run confounder-controlled, 3-fold cross-fitted, Woodbury-REML + SPDE-DEC calibrated causal CCC.
+
+    Accepts either `(dec: SpatialComplex, X, domains, lr_pairs)` or a `.pbx` source as the first argument.
+    """
+    from ._pbx import is_pbx_source, load_pbx
+
+    if is_pbx_source(dec):
+        X_p, c_p, s_p, g_p = load_pbx(dec, require_spatial=True)
+        if lr_pairs is None and X is not None and not sp.issparse(X) and not isinstance(X, np.ndarray):
+            lr_pairs, X = X, X_p
+        elif X is None:
+            X = X_p
+        dec = SpatialComplex(c_p, samples=s_p, seed=seed)
+        if gene_names is None:
+            gene_names = g_p
+        if domains is None:
+            from .domains import DomainModel
+            domains = DomainModel(seed=seed).fit(dec, X).domains
+    elif X is None or domains is None:
+        raise ValueError("X and domains are required unless the first argument is a .pbx spatial source.")
     N, G = X.shape
     if N != dec.N:
         raise ValueError(f"X has {N} rows but SpatialComplex has {dec.N} cells.")

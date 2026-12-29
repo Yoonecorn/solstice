@@ -737,6 +737,11 @@ class FineStep:
         one. What there is is decided on Z_free, where it lies on Z, as apply() has it.
         """
         self.add, t = add, _Contacts(W, np.inf)
+        if Z.shape[1] == 0:
+            self.pull = t.pull = 0.0
+            self.first = self.last = None
+            self._at = Z, Z_free, s, t, z, A
+            return self
         self.pull = t.pull = t.likely_pull(Z_free, s, z, A.shape[1], borders=False)
         c = _Cells(Z, s, z, A.shape[1], t)
         self.first = c.T, c.m, c.P
@@ -759,6 +764,8 @@ class FineStep:
         """Settles the borders and returns the domains (storing post-FineStep posteriors on self.probs_)."""
         Z, Z_free, s, t, z, A = self._at
         del self._at
+        if Z.shape[1] == 0:
+            return z
         z = self._borders(Z, Z_free, s, t, z, A)
         c = _Cells(Z, s, z, A.shape[1], t)
         self.last = c.T, c.m, c.P

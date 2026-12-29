@@ -343,6 +343,72 @@ def solve_binary_cloglog_rows(
     return lam
 
 
+def _fraction_in_box(residual: np.ndarray, denominator: np.ndarray, radius: np.ndarray) -> np.ndarray:
+    """Test residual <= denominator * radius, including exact closed endpoints."""
+    bound = denominator * radius
+    hit = residual < bound
+    for i in np.flatnonzero(residual == bound):
+        r, d = float(residual[i]).as_integer_ratio()
+        s, t = float(radius[i]).as_integer_ratio()
+        hit[i] = r * t <= int(denominator[i]) * s * d
+    return hit
+
+
+def _count_multipliers(x: np.ndarray, b: np.ndarray, rows: np.ndarray, n: int) -> np.ndarray:
+    """Minimum row multipliers certified by the ratios x +/- b (x >= 1; non-integer entries only).
+
+    A reduced p/q inside [x - b, x + b] rules out every competing fraction a/m with m * e < 1,
+    where e = |q*x - p| + q*b: the integer |q*a - m*p| is at most m * e < 1, so q divides every
+    such m. Useful witnesses have q * e < 1 and hence |x - p/q| < 1/(2*q^2) (continued-fraction
+    convergents). Accumulate strongest witnesses first; caller re-verifies every entry.
+    """
+    unit = 1 << np.finfo(np.float64).nmant
+    hi = np.full(len(x), unit, dtype=np.int64)
+    lo = ((x - np.floor(x)) * unit).astype(np.int64)
+    old, q = np.zeros_like(lo), np.ones_like(lo)
+    charge = np.full(len(x), np.inf)
+    idx = np.flatnonzero(lo)
+    while len(idx):
+        a, rem = np.divmod(hi[idx], lo[idx])
+        hi[idx], lo[idx] = lo[idx], rem
+        old[idx], q[idx] = q[idx], old[idx] + a * q[idx]
+        r, w, d = rem / unit, b[idx], q[idx]
+        hit = _fraction_in_box(r, d, w)
+        e = np.nextafter(r + np.nextafter(d * w, np.inf), np.inf)
+        use = hit & (d * e < 1.0)
+        charge[idx[use]] = e[use]
+        idx = idx[(~hit) & ((d * w) * d < 1.0)]
+
+    use = np.flatnonzero(np.isfinite(charge))
+    use = use[np.lexsort((charge[use], rows[use]))]
+    start = np.r_[0, np.cumsum(np.bincount(rows[use], minlength=n))]
+    m = np.ones(n, dtype=np.int64)
+    pos, stop = start[:-1].copy(), start[1:]
+    active = np.flatnonzero(pos < stop)
+    while len(active):
+        j = use[pos[active]]
+        seq = q[j] // np.gcd(m[active], q[j])
+        keep = (m[active].astype(np.float64) * seq) * charge[j] < 1.0
+        active = active[keep]
+        m[active] *= seq[keep]
+        pos[active] += 1
+        active = active[pos[active] < stop[active]]
+    return m
+
+
+def _verify_count_ray(x: np.ndarray, b: np.ndarray, rows: np.ndarray, m: np.ndarray) -> np.ndarray | None:
+    """Return all rounded counts only for a common primitive denominator and unambiguous integers."""
+    scale = m[rows]
+    if np.any(scale * b >= 0.5):
+        return None
+    unit = 1 << np.finfo(np.float64).nmant
+    frac = ((x - np.floor(x)) * unit).astype(np.uint64)
+    frac = ((frac * scale.astype(np.uint64)) & (unit - 1)) / unit
+    if not np.all(_fraction_in_box(np.minimum(frac, 1.0 - frac), scale, b)):
+        return None
+    return np.rint(x * scale - frac) + (frac > 0.5)
+
+
 def recover_exact_counts(
     X: np.ndarray | sp.spmatrix,
     log_base: float | None = None,
@@ -351,13 +417,11 @@ def recover_exact_counts(
 
     Verifies every non-zero entry against a rounding bound derived directly from X.dtype's
     machine epsilon (4 * eps first-order error propagation through normalization, log1p, and cast).
-    For rows whose smallest count exceeds 1, searches small-integer multipliers up to the exact
-    dtype discrimination ceiling (where the rounding bound on the row's largest entry reaches 0.5)
-    using exact continued-fraction denominators in O(log m_max) time. Returns (C_csr, info) only
-    when the entire matrix verifies and contains multi-level counts (max >= 2); otherwise (None, info).
+    Rational reconstruction uses the first informative continued-fraction convergent of each ratio
+    to the row's smallest nonzero entry, accepting a common row multiplier only when an integer
+    determinant certifies it is minimal and every entry verifies. When log_base is omitted, tries
+    natural log1p followed by linear per-cell scaling (maybe_recover_counts additionally checks log2 and log10).
     """
-    from fractions import Fraction
-    import math
 
     Xc = X.tocsr(copy=True) if sp.issparse(X) else sp.csr_matrix(np.asarray(X))
     Xc.sum_duplicates()
@@ -391,46 +455,24 @@ def recover_exact_counts(
         ok = (c_rnd >= 1.0) & (np.abs(c_est - c_rnd) <= np.maximum(bound_1, 4.0 * eps))
         n_gcd_rows = 0
         if not np.all(ok):
-            bad_rows = np.unique(rows_of_nz[~ok])
-            for r_i in bad_rows:
-                s0, s1 = int(indptr[r_i]), int(indptr[r_i + 1])
-                ce_r = c_est[s0:s1]
-                b1_r = bound_1[s0:s1]
-                max_b1 = max(float(np.max(b1_r)), 4.0 * eps)
-                # Exact dtype-derived discrimination ceiling: largest m where rounding bound stays < 0.5
-                m_max = int(np.floor(0.5 / max_b1))
-                if m_max < 2:
-                    return None, {"verified": False, "mode": mode_tag, "reason": "exceeds_dtype_bound"}
-                # Find minimal common integer multiplier <= m_max via exact continued-fraction denominators
-                bad_loc = np.flatnonzero(~ok[s0:s1])
-                m_cand = 1
-                ok_row = True
-                for j_loc in bad_loc:
-                    d_j = Fraction(float(ce_r[j_loc])).limit_denominator(m_max).denominator
-                    m_cand = math.lcm(m_cand, d_j)
-                    if m_cand > m_max:
-                        ok_row = False
-                        break
-                if (not ok_row) or m_cand < 2:
-                    return None, {"verified": False, "mode": mode_tag, "n_fail": int(np.sum(~ok))}
-                cm = ce_r * float(m_cand)
-                cm_r = np.rint(cm)
-                bm = np.maximum(float(m_cand) * b1_r, 4.0 * eps * float(m_cand))
-                if not np.all((cm_r >= 1.0) & (bm < 0.5) & (np.abs(cm - cm_r) <= bm)):
-                    return None, {"verified": False, "mode": mode_tag, "n_fail": int(np.sum(~ok))}
-                c_rnd[s0:s1] = cm_r
-                ok[s0:s1] = True
-                n_gcd_rows += 1
+            bad = ~ok
+            bad_rows = np.unique(rows_of_nz[bad])
+            m = _count_multipliers(c_est[bad], np.maximum(bound_1[bad], 4.0 * eps), rows_of_nz[bad], N)
+            if np.any(m[bad_rows] == 1):
+                return None, {"verified": False, "mode": mode_tag, "n_fail": int(np.sum(bad))}
+            c_rnd = _verify_count_ray(c_est, np.maximum(bound_1, 4.0 * eps), rows_of_nz, m)
+            if c_rnd is None:
+                return None, {"verified": False, "mode": mode_tag, "n_fail": int(np.sum(bad))}
+            n_gcd_rows = len(bad_rows)
         if float(np.max(c_rnd)) < 2.0:
             return None, {"verified": False, "mode": mode_tag, "reason": "binary_or_constant"}
-        # Count rows whose positive counts are all identical (e.g., single-gene rows or [k, k, ...]),
-        # where a shared per-row integer factor cannot be identified from row-normalized values alone.
         c_min_row = np.full(N, np.inf, dtype=np.float64)
         c_max_row = np.zeros(N, dtype=np.float64)
         np.minimum.at(c_min_row, rows_of_nz, c_rnd)
         np.maximum.at(c_max_row, rows_of_nz, c_rnd)
         n_ambig = int(np.sum((row_nnz > 0) & (c_min_row == c_max_row)))
-        C_rec = sp.csr_matrix((c_rnd.astype(np.float32), Xc.indices.copy(), Xc.indptr.copy()), shape=Xc.shape)
+        out_dtype = np.float32 if float(np.max(c_rnd)) <= float(1 << (np.finfo(np.float32).nmant + 1)) else np.float64
+        C_rec = sp.csr_matrix((c_rnd.astype(out_dtype, copy=False), Xc.indices.copy(), Xc.indptr.copy()), shape=Xc.shape)
         return C_rec, {
             "verified": True,
             "mode": mode_tag,
@@ -438,19 +480,29 @@ def recover_exact_counts(
             "n_rows_scale_ambiguous": n_ambig,
         }
 
-    # Try 1: log1p(scale_i * C_ij) with declared base (default natural log e)
-    ln_b = float(np.log(log_base)) if (log_base is not None and float(log_base) > 0.0) else 1.0
-    xs = data * ln_b
-    inf1: dict = {"verified": False, "mode": "log1p", "reason": "overflow"}
-    if float(np.max(xs)) <= 50.0:
+    def _try_base(tag: str, ln_b: float):
+        if ln_b == 0.0:
+            return _try_y(data, np.ones_like(data), tag)
+        xs = data * ln_b
+        if float(np.max(xs)) > 50.0:
+            return None, {"verified": False, "mode": tag, "reason": "overflow"}
         y1 = np.expm1(xs)
         re1 = (xs * np.exp(xs)) / np.maximum(y1, 1e-30)
-        C1, inf1 = _try_y(y1, re1, "log1p")
-        if C1 is not None:
-            return C1, inf1
+        return _try_y(y1, re1, tag)
 
-    # Try 2: linear per-cell scaling (e.g., linear CP10k or size-factor normalized counts without log)
-    C2, inf2 = _try_y(data, np.ones_like(data), "linear")
+    if log_base is not None:
+        lb = float(log_base)
+        if lb == 0.0:
+            return _try_base("linear", 0.0)
+        if lb < 0.0 or lb == 1.0 or not np.isfinite(lb):
+            raise ValueError(f"log_base must be 0.0 (linear) or a finite base > 0 and != 1, got {log_base!r}")
+        return _try_base("log1p", float(np.log(lb)))
+
+    # Default log_base=None: natural log1p first, then linear per-cell scaling.
+    C1, inf1 = _try_base("log1p", 1.0)
+    if C1 is not None:
+        return C1, inf1
+    C2, inf2 = _try_base("linear", 0.0)
     if C2 is not None:
         return C2, inf2
     return None, {"verified": False, "log1p": inf1, "linear": inf2}

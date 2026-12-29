@@ -11,6 +11,8 @@ deviation, so that no mixture of cell types of different RNA content looks like 
 """
 from __future__ import annotations
 
+import os
+
 from dataclasses import dataclass
 
 import numpy as np
@@ -444,8 +446,8 @@ def _balanced(arrays: Arrays, X, root: np.ndarray):
 
 
 def find_svgs(
-    dec: SpatialComplex,
-    X: np.ndarray | sp.spmatrix,
+    dec: SpatialComplex | str | os.PathLike,
+    X: np.ndarray | sp.spmatrix | None = None,
     gene_names: list[str] | np.ndarray | None = None,
     state_basis: np.ndarray | None = None,
     edge_integrity: np.ndarray | None = None,
@@ -457,8 +459,20 @@ def find_svgs(
     """
     Discover calibrated SVGs in native 2D, 3D, or multi-sample tissues across broad, focal, and periodic patterns.
 
+    Accepts either `(dec: SpatialComplex, X)` or a `.pbx` file path / HTTP(S) URL / `PbxReader` as the first argument.
     n_probes has no effect: it is accepted because older versions, which drew random probes, had it.
     """
+    from ._pbx import is_pbx_source, load_pbx
+
+    if is_pbx_source(dec):
+        X_p, c_p, s_p, g_p = load_pbx(dec, require_spatial=True)
+        dec = SpatialComplex(c_p, samples=s_p, seed=seed)
+        if X is None:
+            X = X_p
+        if gene_names is None:
+            gene_names = g_p
+    elif X is None:
+        raise ValueError("X is required unless the first argument is a .pbx spatial source.")
     N, G = X.shape
     if N != dec.N:
         raise ValueError(f"X has {N} rows but SpatialComplex has {dec.N} cells.")

@@ -4,16 +4,16 @@
 
 **Spatial Operator Learning for Signaling, Tissue Interfaces & Cellular Ecosystems**
 
-> **What's new in v0.22.0:**
+> **What's new in v0.23.0:**
 >
-> - **Border & heteroscedastic SVGs (`svg.py`, `focal.py`):** Bilateral capture normalization (counting variance + `edge_integrity`), conditional oscillatory dispersion (100% niche recall), and hybrid log-scale classes cut sharp-border FPR **80.7% -> 1.1%** (`q < 0.05`) and heteroscedastic Gaussian FPR **22.8–64.4% -> 4.4–6.4%** (**0.0–0.2%** `q < 0.05`), holding **0/26** real null runs.
-> - **Mixed-density geometry & scale-invariant CCC (`geometry.py`, `ccc.py`):** Per-slice serial scales, 1-NN void pruning, 3D unique-site Delaunay, and retained <64-cell Welch tiles fix 3D crashes, **64/64 -> 0/64** diffuse isolation (**5/5** recall), and 3D dups. `dec.unit` REML fixes scale drift (**80% -> 0%**); bounded LR `w_het` restores **5/5** recall (**9 -> 8** open targets).
-> - **Transfer, multi-section, coloc & diagnostics (`anndata_io.py`, `sections.py`, `coloc_m1.py`, `fine.py`, `domains.py`):** Frozen-ref `transform()` (**73.1% -> 100%**), DESeq + Spike-and-Slab BIC (**0%** mild-chem FP, 2/3-sec **ARI 1.000**), symmetric `coloc_m1` (**0.0000** drift), post-`FineStep` `edge_integrity` (**0.0000**), and L1 `niche_score` (**0.246 -> 0.938**).
+> - **Zero-dependency PBX spatial ingestion (`_pbx.py`, `anndata_io.py`, `svg.py`, `ccc.py`):** Pass `.pbx` paths, HTTP(S) Range URLs, or `PbxReader` directly to `SOLSTICE.fit`, `fit_pbx`, `transform`, `find_svgs`, `find_signaling`, and `fit_anndata` with pure-stdlib deflate-raw fallback (**0-ULP** parity on Xenium 36.5k and CosMx 44.7k).
+> - **Domain null calibration & Berkson-free products (`domains.py`):** Seen-only profile + Bonferroni domain null calibration holds **0/48** 65k discs & **1/100** low-rank Gaussian nulls (vs 1/100); nested seen-only capture `D_hat` in `Products` cuts Berkson FPs **28/32 -> 0/32** (2.5k) and **15/16 -> 0/16** (10k).
+> - **Primitive count recovery & singleton-safe consensus (`canonical.py`, `consensus.py`):** Vectorized continued-fraction + pre-order recovery restores **10/10** `osmFISH` `log1p_f32` nulls & **256/256** dup-coord ties; singleton exclusion lifts Open-15 aK **0.6010** (+1.58 pp), DLPFC-7 aK **0.5690** (+4.09 pp), and DLPFC-5 fK **0.5277** (+3.01 pp).
 https://github.com/user-attachments/assets/cd3b07a4-be65-427e-be07-d0072885326e
 
 *SOLSTICE — The distance between two cells (4:33 explainer; [full 1080p60 master MP4](https://github.com/openevidence/solstice/releases/download/v0.4.0/SOLSTICE_explainer_1080p60.mp4)).*
 
-SOLSTICE (v0.22.0) is a unified spatial transcriptomics framework with **zero tuning knobs** (no dataset-specific user tuning). It runs natively on 2D, 3D, anisotropic serial-section 3D, and multi-sample cohorts using Discrete Exterior Calculus (DEC) operators on CPU or CUDA GPU.
+SOLSTICE (v0.23.0) is a unified spatial transcriptomics framework with **zero tuning knobs** (no dataset-specific user tuning). It runs natively on 2D, 3D, anisotropic serial-section 3D, and multi-sample cohorts using Discrete Exterior Calculus (DEC) operators on CPU or CUDA GPU.
 
 - **Multi-scale domains & registration:** Intrinsic Euclidean frame (`geometry.py`), fused CSR ordering (`canonical.py`), multinomial residuals (`sections.py`), Fisher co-expression (`moments.py`), laminar consensus (`consensus.py`), slope auto-K (`resolution.py`), niche scan (`scan.py`), likelihood pull (`fine.py`), and conserved boundary registration (`registration.py`).
 - **Calibrated SVGs (deterministic seeded Haar-sign pyramid, 0.0% seed flips):** Broad patterns score multi-scale random walks by exact first three cumulants with deterministic seeded Haar signs (`seed + 303`). Hot spots use exact depth-matched saddlepoint laws; periodic patterns use tiled periodograms with exact tile covariance.
@@ -22,7 +22,7 @@ SOLSTICE (v0.22.0) is a unified spatial transcriptomics framework with **zero tu
 
 ## Visual Overview
 
-*(Plates below show v0.5.1 renders; Section B2 reports paired v0.21.0 vs. v0.22.0 open benchmarks while Sections A, B, C, and D carry v0.10.0 references.)*
+*(Plates below show v0.5.1 renders; Section B2 reports paired v0.22.0 vs. v0.23.0 open benchmarks while Sections A, B, C, and D carry v0.10.0 references.)*
 
 ### 1. Multi-Scale Spatial Domains, Non-Convex 2D/3D Geometry & 167,780-Cell Single-Cell Cancer TME
 
@@ -73,11 +73,21 @@ Outputs written into `adata`:
 
 ---
 
-## Benchmarks (v0.22.0)
+### Direct `.pbx` Spatial Ingestion (Zero Extra Dependencies)
+
+```python
+from solstice import SOLSTICE, find_svgs
+
+model = SOLSTICE(device="auto")
+domains = model.fit("tissue.pbx")          # reads counts, cell/spatial, cell/slice & gene/name
+svgs = find_svgs("tissue.pbx")             # standalone .pbx SVG & find_signaling support
+```
+
+## Benchmarks (v0.23.0)
 
 Scanpy (CP10k → log1p → HVG 2,000 → PCA 50 → Leiden), Squidpy Moran's I, and LIANA CellPhoneDB run from installed packages; Banksy, SPARK-X, CellChat, and COMMOT follow published methods.
 
-Sections A, B, C, and D carry v0.10.0 references. Section B2 reports paired v0.21.0 vs. v0.22.0 open benchmarks under the consistent unfiltered evaluation protocol.
+Sections A, B, C, and D carry v0.10.0 references. Section B2 reports paired v0.22.0 vs. v0.23.0 open benchmarks under the consistent unfiltered evaluation protocol.
 
 ### A. Multi-Physics Synthetic Ground-Truth Suite (T1–T9)
 
@@ -115,14 +125,16 @@ On Xenium Breast Cancer across 3 seeds, `CXCL12->CXCR4` hits **p = 0.0039–0.00
 | **Held-Out 4:** Visium Human Lymph Node (36,601 genes) | 4,035 | — | — | **K = 9 (PAS 0.1926 vs. 0.3006)**; **Decoys 0/20** (5/5, 0/27 q-flips; no pair reaches q < 0.05 in 27-pair family); raw-fit `CCL21` p **0.0051–0.0286** (v0.8.0: 0.0255–0.1463); CPU shuf 1.82×10⁻¹¹ | 24.4 s |
 | **Held-Out 5:** 10x Xenium Breast Cancer Rep1 (313 genes, K=10) | 167,780 | — | — | **313/313 SVGs** (128.2 s vs. 131.8 s in v0.8.0); **CCC (3 seeds): `CXCL12->CXCR4` p 0.0039–0.0084 (3/3); unrelated 10/240 (4.2%) p < 0.05, 1/240 q < 0.05; adj 2–3/4** | 128.17 s (SVGs) |
 
-### B2. 15-Dataset Open & Non-Cortex Benchmarks (v0.22.0 vs. v0.21.0 and Incumbents)
+### B2. 15-Dataset Open & Non-Cortex Benchmarks (v0.23.0 vs. v0.22.0 and Incumbents)
 
-Paired on unfiltered full slides (0/15 5-seed flips, 30/30 matched-ISA CPU==L4 GPU [29/30 cross-ISA Zen vs AVX-512], 42/42 native == portable exact), SOLSTICE v0.22.0 lifts Open-15 to **0.6722 (0.6774)** fK / **0.5852 (0.6081)** aK, holds **42/42** Class-4 **1.0000**, and **0/26** real SVG null runs.
+Paired on unfiltered full slides (0/15 5-seed flips, 30/30 matched-ISA CPU==L4 GPU exact, 42/42 native == portable exact), SOLSTICE v0.23.0 lifts Open-15 aK to **0.6010 (0.6155)**, DLPFC-7 aK to **0.5690**, and DLPFC-5 fK to **0.5277**, holding **42/42** Class-4 **1.0000** and **0/26** real SVG null runs.
 
 | Method | All-15 Median ARI (Mean) | DLPFC-7 Median ARI (Mean) | SDMBench-8 Median ARI (Mean) |
 | :--- | :---: | :---: | :---: |
-| **SOLSTICE 0.22.0 (fixed-K, 5-seed)** | **0.6722** (0.6774) | **0.5827** (0.6140) | 0.7049 (0.7329) |
-| **SOLSTICE 0.22.0 (auto-K, 5-seed)** | **0.5852** (0.6081) | 0.5281 (0.5251) | **0.6508** (0.6808) |
+| **SOLSTICE 0.23.0 (fixed-K, 5-seed)** | **0.6688** (0.6740) | **0.5827** (0.6066) | **0.7049** (0.7329) |
+| **SOLSTICE 0.23.0 (auto-K, 5-seed)** | **0.6010** (0.6155) | **0.5690** (0.5408) | **0.6508** (0.6808) |
+| SOLSTICE 0.22.0 (fixed-K, 5-seed) | 0.6722 (0.6774) | 0.5827 (0.6140) | 0.7049 (0.7329) |
+| SOLSTICE 0.22.0 (auto-K, 5-seed) | 0.5852 (0.6081) | 0.5281 (0.5251) | 0.6508 (0.6808) |
 | SOLSTICE 0.21.0 (fixed-K, 5-seed) | 0.6233 (0.6582) | 0.5827 (0.6138) | 0.6729 (0.6971) |
 | SOLSTICE 0.21.0 (auto-K, 5-seed) | 0.5690 (0.6013) | 0.5281 (0.5262) | 0.6483 (0.6671) |
 | SOLSTICE 0.20.0 (fixed-K, 5-seed) | 0.6233 (0.6582) | **0.5827** (0.6138) | 0.6729 (0.6971) |
@@ -186,26 +198,25 @@ Across smooth Matérn-3/2 random fields (`G = 50`, auto-K), SOLSTICE's full-N ex
 
 ## Limitations & Tradeoffs
 
-- **Euclidean invariance & Open-15:** `_own_frame` holds **1.0000** invariance on 42/42 real slides (0 flips). Open-15 lifts to **0.6722 (0.6774)** fK and **0.5852 (0.6081)** aK, DLPFC-5 fK holds **0.4976 (0.5243)**, Allen-16 fK lifts **0.4421 -> 0.4520**, and All-42 fK lifts **0.5307 -> 0.5396**.
-- **Smoothness & diagnostics:** `registration.py` holds PAS at **0.0051** (Visium-3), **0.0079** (Allen-16), **0.0097** (DLPFC-5), and **0.0086** (Open-15). Post-`FineStep` diagnostics drop rescued niche-boundary `edge_integrity` to **0.0000** and lift heteroscedastic `niche_score` AUROC **0.2464 -> 0.9377**.
-- **SVG nulls, borders & power:** Bilateral `_capture`, conditional oscillatory dispersion (100% niche recall), and hybrid classes hit **0/26** real null runs (>533k genes: 0/14 perm, 0/12 Poisson), **80.7% -> 1.1%** border `q < 0.05` FPR, **0.0–0.2%** Gaussian `q < 0.05`, **0** `peak`/`comb`/`frag5`, **0.9410** DLPFC-7 AUROC, and **0/500** CUDA flips.
-- **Depth nulls, CCC & shuffles:** Holds **0/90** count & binary depth nulls, **0/40** co-expression nulls, **0/9** `log1p` slides, **0/64** detached role-swaps (0.0% max), **0/48** N >= 10k & **0/24** `osmFISH` shuffles, **0/15** 5-seed flips, **10/10** discs (1k–70k = 1), **0/5** 3D/2D scaled CCC nulls, and **5/5** constitutive-R recall.
-- **Speed, RAM & megascale (8-thread matched CPU):** Holds all 42/42 real tissues **< 1.09 GiB** (geomean **6.99 s** / **577 MiB**, max **1111 MiB**, Modal L4 Open-15 **227.7 s**). Megascale stays bit-exact (`bin01_6k` **7.16 s**, 300k **38.02 s**, 1M **125.97 s**, 2M **339.64 s**).
-- **Open constants (8 conservative targets — `w_het` retired from 9 -> 8):** Bounded normal LR `w_het`, bilateral `_capture`, oscillatory dispersion, hybrid `like_cells`, and DESeq + Spike-and-Slab BIC add **zero** new statistical cliffs; note `geometry.py` extends its 2.2 void-cut factor to local 1-NN `2.2 * min(h_loc)` (ARI-sensitive across 0.5x..2x on irregular slides).
+- **Euclidean invariance & Open-15:** `_own_frame` holds **1.0000** invariance on 42/42 real slides (0 flips). Open-15 reaches **0.6688 (0.6740)** fK and **0.6010 (0.6155)** aK, DLPFC-5 fK lifts **0.4976 -> 0.5277**, and All-42 lifts to **0.5454** fK / **0.4771** aK.
+- **Smoothness & `.pbx` ingestion:** `registration.py` holds PAS at **0.0053** (Visium-3), **0.0079** (Allen-16), **0.0091** (DLPFC-5), and **0.0090** (Open-15). Zero-dependency `_pbx.py` hits **0-ULP** parity on Xenium 36.5k and CosMx 44.7k with or without `zstandard`.
+- **Domain nulls, count recovery & Berkson products:** Seen-only Bonferroni `_by_chance` holds **0/48** 65k discs & **1/100** low-rank Gaussian nulls; vectorized continued-fraction recovery restores **10/10** `osmFISH` `log1p_f32` nulls & **208 -> 256/256** tie-inverting duplicate-coord parity; nested capture `D_hat` cuts Berkson FPs **28/32 -> 0/32** (2.5k) and **15/16 -> 0/16** (10k).
+- **SVG & canonical nulls:** Holds **0/26** real full-gene SVG null runs (>533k genes), **0.9410** DLPFC-7 AUROC, **0/500** CUDA flips, **0/90** count & binary depth nulls, **0/40** co-expression nulls, **0/9** `log1p` slides, **0/64** detached role-swaps, **0/48** N >= 10k & **0/24** `osmFISH` shuffles, and **10/10** discs (1k–70k = 1).
+- **Speed, RAM & megascale (8-thread matched CPU):** Holds all 42/42 real tissues **< 1.09 GiB** (geomean **7.29 s** / **584 MiB**, max **1107 MiB**, Modal L4 Open-15 **235.9 s**). Megascale stays bit-exact (`bin01_6k` **7.18 s**, 300k **37.77 s**, 1M **122.41 s**, 2M **337.03 s**).
+- **Open constants (8 conservative targets, 0 added in v0.23.0):** All four v0.23.0 cures and `_pbx.py` add **zero** new statistical cliffs; note `geometry.py` extends its 2.2 void-cut factor to local 1-NN `2.2 * min(h_loc)` (ARI-sensitive across 0.5x..2x on irregular slides).
 
 <details>
-<summary><b>Code-Verified Open Constants & Scaling Reference (v0.22.0, 8 Open Targets)</b></summary>
+<summary><b>Code-Verified Open Constants & Scaling Reference (v0.23.0, 8 Open Targets)</b></summary>
 
-- **Retired in v0.22.0 (9 -> 8):** Replaced global `w_het` gate (0.01) & exponents (2, 4) with bounded per-domain normal LR `1 - (1 - s_k)^(n_k / 2)` (`s_k = min(Var_k(R_res), Var_k(R)) / max(Var(R), Var_k(R), 1e-6)`) and BMA energy-squared weights (`ccc.py`). Zero new statistical cliffs added.
-- **Carried CCC (`ccc.py`, 1 open):** `w_lo` (`ccc.py:1969`, Laplace weight 1.0, flat <3% across 0.5x..2x).
-- **Domains (`domains.py`, 2 open):** `alpha_g` cap 2.0 (`domains.py:728`); `PROGRAMS = 24` (`domains.py:237`). *(Swept flat: `bio_floor = 0.04` [`domains.py:1434`], 0.00000 delta.)*
+- **Carried CCC (`ccc.py`, 1 open):** `w_lo` (`ccc.py:1990`, Laplace weight 1.0, flat <3% across 0.5x..2x).
+- **Domains (`domains.py`, 2 open):** `alpha_g` cap 2.0 (`domains.py:725`); `PROGRAMS = 24` (`domains.py:237`). *(Swept flat: `bio_floor = 0.04` [`domains.py:1439`], 0.00000 delta.)*
 - **Consensus (`consensus.py`, 3 open, unchanged from v0.17.0):** `FINEST, WIDE = 4, 8` (`consensus.py:31`, auto-K sensitive across 2..16); `FINER` span 1.5 (`consensus.py:32`); `RIDGE = 0.2` (`consensus.py:35`). *(Swept flat: `ROUNDS = 1..128`, `sweeps = 5`.)*
 - **Auto-K resolution (`resolution.py`, 2 open):** `WITHIN = 0.25` (`resolution.py:35`, derived 1/4 slope-halving ratio); `FOREST` leaf range 32–64 (`resolution.py:38`). *(Swept flat: `MAX_TWINS = 64` [`resolution.py:36`].)*
-- **Geometry note (`geometry.py`):** Adaptive void pruning extends the existing 2.2 factor (`2.2 * min(h_loc)`) to preserve diffuse regions; 0.5x..2x sweeps vary ARI on irregular slides (`sdm_starmap_bz9` 0.671..0.529, `dlpfc_151669` aK 0.434..0.332) while keeping diffuse isolation at 0.0%.
-- **Fine, registration & second-moment modules (`fine.py`, `registration.py`, `moments.py`, 0 open):** Contact pull derived from likelihood (`_Contacts.likely_pull`); boundary assignment derived from exact Epanechnikov covariance + Bayesian edge odds + Jeffreys multinomial transport; state rank derived spectrally. *(Flat/infra: `SEEDS = 32` [`fine.py:35`], `self.n // 16` [`fine.py:232`].)*
+- **Geometry note (`geometry.py`):** Adaptive void pruning extends the existing 2.2 factor (`2.2 * min(h_loc)`) to preserve diffuse regions; 0.5x..2x sweeps vary ARI on irregular slides while keeping diffuse isolation at 0.0%.
+- **Fine, registration, second-moment & PBX modules (`fine.py`, `registration.py`, `moments.py`, `_pbx.py`, 0 open):** Contact pull derived from likelihood; boundary assignment from Epanechnikov covariance + Bayesian edge odds; state rank derived spectrally; PBX v1 binary codec/CRC checks are exact format specification constants.
 - **Scan & fine reference constants:** Hidden-niche scan (`scan.py`): `BLOCK = 1024`, `CUT = 4.0`, `MOST = 16`, self-weight cut-off 0.5, place cap 512. Fine (`fine.py`): `SHUFFLES = 8`, `WITNESSES = 5_000`.
 - **Gene test constants (`svg.py`, `focal.py`, `tilenull.py`):** 4 walk steps, 2 & 8 focal steps, 64 top groups, 4th-largest cap, 2-SE unit, n^(1/4) depth/log-scale classes, 0.5 self-weight, 24 freqs.
-- **Multi-section (`sections.py`) & solvers:** `WIDTH = 1.6` (`:27`), `CUT = 3.5` (`:28`), `DIRECTIONS = 24` (`:29`), `RANK = 64` (`:30`), `MAX_WINDOWS = 2048` (`:31`), `MAX_TOTAL = 16384` (`:32`); Marchenko-Pastur overlapping-window edge + pairwise DESeq-anchored Spike-and-Slab vs `_Mixed` BIC. Exact LU for N <= 10k (2D) / 3k (3D); canonical XOR AMG; ref-counted BLAS locking (`solver.py`).
+- **Multi-section (`sections.py`) & solvers:** `WIDTH = 1.6` (`:27`), `CUT = 3.5` (`:28`), `DIRECTIONS = 24` (`:29`), `RANK = 64` (`:30`), `MAX_WINDOWS = 2048` (`:31`), `MAX_TOTAL = 16384` (`:32`); Marchenko-Pastur edge + pairwise DESeq Spike-and-Slab vs `_Mixed` BIC. Exact LU for N <= 10k (2D) / 3k (3D); canonical XOR AMG; ref-counted BLAS locking (`solver.py`).
 
 </details>
 
