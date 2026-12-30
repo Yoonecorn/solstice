@@ -1,8 +1,9 @@
 """
 How many domains? A count that depends on the tissue, not on how much of it was measured.
 
-Leaves. A smooth field says which cells belong together: it is cut into 32 to 64 small leaves. The unsmoothed values say how
-different the leaves are: a leaf gets the mean unsmoothed profile of its cells. Smoothing turns a sharp border into a ramp; the
+Leaves. A smooth field says which cells belong together: it is cut into 32 to 64 small leaves. Behind the last domain a drop can only be seen if there are
+leaves left, so where half of them are taken there are twice as many, and again, as long as this shows more domains. The unsmoothed values say how different the
+leaves are: a leaf gets the mean unsmoothed profile of its cells. Smoothing turns a sharp border into a ramp; the
 unsmoothed cells on either side of it still have the profile of their own side, so a ramp does not count as a domain of its own.
 Gains. An exact mass-weighted Ward tree over the leaves gives g_K, the drop of the variance within domains, per cell, when K-1
 domains become K. How wide to smooth and where to cut are arbitrary, so gains are geometric means over the scales of the maps and several cuts each.
@@ -117,15 +118,15 @@ def ward_gains(M: np.ndarray, w: np.ndarray) -> np.ndarray:
     return out
 
 
-def _cuts(n: int) -> list[tuple[int, bool]]:
-    """The leaf cuts for n cells: (number of leaves, whether landmarks follow the leading axis of the field)."""
-    return list(dict.fromkeys((int(min(s, max(4, n // 25))), v) for s, v in FOREST))
+def _cuts(n: int, finer: int = 1) -> list[tuple[int, bool]]:
+    """The leaf cuts for n cells, so many times finer than usual: (number of leaves, whether landmarks follow the leading axis of the field)."""
+    return list(dict.fromkeys((int(min(finer * s, max(4, n // 25))), v) for s, v in FOREST))
 
 
-def cut_gains(U: np.ndarray, Z: np.ndarray, T: np.ndarray, cuts: list[tuple[int, bool]]) -> list[np.ndarray]:
+def cut_gains(U: np.ndarray, Z: np.ndarray, T: np.ndarray, cuts: list[tuple[int, bool]], finer: int = 1) -> list[np.ndarray]:
     """Gains for each leaf cut: U decides which cells belong together, the unsmoothed Z how different they are."""
     Y, X = (U - U.mean(axis=0)) @ T, (Z - Z.mean(axis=0)) @ T
-    start = {v: _landmarks(Y, v) for v in {v for _, v in cuts}}
+    start = {v: _landmarks(Y, v, 8192 * finer, 1500 * finer) for v in {v for _, v in cuts}}
 
     def gains(cut: tuple[int, bool]) -> np.ndarray:
         lab = cut_leaves(Y, cut[0], start[cut[1]])
@@ -192,24 +193,39 @@ def count_from_gains(gains: np.ndarray, floor: float, slope: tuple[np.ndarray, n
     return 2 if real[-1] <= 0.0 else 2 + int(np.argmax(real >= (1.0 - WITHIN) * real[-1])), False
 
 
-def domain_count(smooth, Z: np.ndarray, removed: np.ndarray, stream: int = 5, only_flat: bool = False) -> tuple[int, dict]:
+def domain_count(smooth, Z: np.ndarray, removed: np.ndarray, stream: int = 5, only_flat: bool = False, finer: int = 1) -> tuple[int, dict]:
     """
     smooth: gives the fields of all scales, one after another, for unsmoothed values of the cells; Z: these values; removed: Z minus its field of the
-    finest scale; only_flat: the count is needed only if the tissue is flat, so the noise is not measured where no gain drops as it does behind flat domains.
+    finest scale; only_flat: the count is needed only if the tissue is flat, so the noise is not measured where no gain drops as it does behind flat domains;
+    finer: leaves to begin with, in units of FOREST.
     """
     at = np.linspace(0, len(Z) - 1, min(len(Z), CELLS)).astype(np.int64)
-    T, cuts = noise_metric(removed), _cuts(len(at))
-    all_cuts = share_out(lambda U: cut_gains(U, Z[at], T, cuts), [U[at] for U in smooth(Z)])
+    T, fields = noise_metric(removed), [U[at] for U in smooth(Z)]
+    of = lambda finer, only_flat: _count(smooth, fields, Z[at], at, T, removed, _cuts(len(at), finer), finer, stream, only_flat)  # noqa: E731
+    k, info = found = of(finer, only_flat)
+    while 2 * k >= FOREST[0][0] * finer and _cuts(len(at), 2 * finer) != _cuts(len(at), finer):
+        finer *= 2
+        k, info = of(finer, True)
+        if not info["exact"]:                   # no more domains than were seen before: a resolution does not become a number by being looked at closely
+            break
+        found = k, info
+    return found
+
+
+def _count(
+    smooth, fields: list[np.ndarray], Z: np.ndarray, at: np.ndarray, T: np.ndarray, removed: np.ndarray, cuts: list[tuple[int, bool]], finer: int, stream: int, only_flat: bool,
+) -> tuple[int, dict]:
+    """domain_count() from fields that are cut in one way. at: the cells that fields and Z consist of."""
+    all_cuts = share_out(lambda U: cut_gains(U, Z, T, cuts, finer), fields)
     logs = [np.log(np.maximum(g, 1e-12 * max(float(g[0]), 1e-300))) for gains in all_cuts for g in gains]
     gains = np.mean([x[: min(map(len, logs))] for x in logs], axis=0)
-    E, floors, slope = removed - removed.mean(axis=0), [], slope_drops(tuple(k for k, _ in cuts))
+    E, floors, slope = removed - removed.mean(axis=0), [], slope_drops(tuple(k for k, _ in cuts), 4096 * finer)
     if only_flat and not count_from_gains(gains, -np.inf, slope)[1]:
         return 0, {"gains": np.exp(gains), "floor": 0.0, "exact": False, "twins": 0, "counts": []}
     while True:                                 # twins: 2, 4, 8, ... until every floor inside the 99.7 % Student interval gives the same count
         for a in range(len(floors), max(2, 2 * len(floors))):
             twin = (2.0 * np.random.default_rng([stream, a]).integers(0, 2, (len(E), 1)) - 1.0) * E
-            fields = list(enumerate(U[at] for U in smooth(twin)))
-            first = share_out(lambda f: cut_gains(f[1], twin[at], T, [cuts[(a + f[0]) % len(cuts)]])[0][0], fields)
+            first = share_out(lambda f: cut_gains(f[1], twin[at], T, [cuts[(a + f[0]) % len(cuts)]], finer)[0][0], list(enumerate(U[at] for U in smooth(twin))))
             floors.append(float(np.mean(np.log(np.maximum(first, 1e-300)))))
         m, half = float(np.mean(floors)), float(student_t.ppf(0.9985, len(floors) - 1) * np.std(floors, ddof=1) / np.sqrt(len(floors)))
         counts = sorted({count_from_gains(gains, m + x * half, slope)[0] for x in np.linspace(-1.0, 1.0, 65)})

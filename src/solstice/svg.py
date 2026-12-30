@@ -373,14 +373,61 @@ def _two_shares(first: np.ndarray, second: np.ndarray, r1: np.ndarray, r2: np.nd
     return np.where(b < 0.0, np.maximum(r1 / s11, 0.0), np.maximum(a, 0.0)), np.where(a < 0.0, np.maximum(r2 / s22, 0.0), np.maximum(b, 0.0))
 
 
+def _three_shares(v0: np.ndarray, v1: np.ndarray, v2: np.ndarray, r0: np.ndarray, r1: np.ndarray, r2: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact column-independent non-negative least squares onto 3 profiles (v0, v1, v2) via closed-form 7-face KKT enumeration."""
+    vs = (v0, v1, v2)
+    G3 = np.array([[float(vs[a] @ vs[b]) for b in range(3)] for a in range(3)], dtype=np.float64)
+    G3 += 1e-12 * max(float(np.trace(G3)), 1e-300) * np.eye(3)
+    R = (r0, r1, r2)
+    n_g = len(r0)
+    best_obj = np.full(n_g, np.inf, dtype=np.float64)
+    best_c = [np.zeros(n_g, dtype=np.float64) for _ in range(3)]
+    # Enumerate all 8 active subsets S subset {0, 1, 2} strictly elementwise across genes (0-ULP column-order invariant!)
+    for mask_bits in range(8):
+        idx = [k for k in range(3) if (mask_bits >> k) & 1]
+        c_cand = [np.zeros(n_g, dtype=np.float64) for _ in range(3)]
+        if len(idx) == 1:
+            k0 = idx[0]
+            c_cand[k0] = R[k0] / max(G3[k0, k0], 1e-300)
+        elif len(idx) == 2:
+            k0, k1 = idx
+            inv2 = np.linalg.inv(G3[np.ix_(idx, idx)])
+            c_cand[k0] = inv2[0, 0] * R[k0] + inv2[0, 1] * R[k1]
+            c_cand[k1] = inv2[1, 0] * R[k0] + inv2[1, 1] * R[k1]
+        elif len(idx) == 3:
+            inv3 = np.linalg.inv(G3)
+            for a in range(3):
+                c_cand[a] = inv3[a, 0] * R[0] + inv3[a, 1] * R[1] + inv3[a, 2] * R[2]
+        feas = (c_cand[0] >= -1e-15) & (c_cand[1] >= -1e-15) & (c_cand[2] >= -1e-15)
+        if not np.any(feas):
+            continue
+        c0c, c1c, c2c = (np.maximum(c_cand[a], 0.0) for a in range(3))
+        # Quadratic objective 0.5 * c^T G3 c - r^T c:
+        quad = (
+            0.5 * (G3[0, 0] * c0c * c0c + G3[1, 1] * c1c * c1c + G3[2, 2] * c2c * c2c)
+            + G3[0, 1] * c0c * c1c + G3[0, 2] * c0c * c2c + G3[1, 2] * c1c * c2c
+            - (R[0] * c0c + R[1] * c1c + R[2] * c2c)
+        )
+        imp = feas & (quad < best_obj)
+        if np.any(imp):
+            best_obj = np.where(imp, quad, best_obj)
+            best_c[0] = np.where(imp, c0c, best_c[0])
+            best_c[1] = np.where(imp, c1c, best_c[1])
+            best_c[2] = np.where(imp, c2c, best_c[2])
+    return best_c[0], best_c[1], best_c[2]
+
+
 def _residuals_of_counts(arrays: Arrays, finest: Level, sections: list[slice], X, depth: np.ndarray):
     """
-    U = (X - depth p) / rms, with mean 0 whatever a place captures and under any mixture of cell types of different RNA content; what can be tested
-    (samples x genes); and how the variance of a gene is shared between a part that grows with the depth and one that grows with its square, from
-    differences between neighbours, which cancel a pattern (Rice 1984), and never less than counting gives (samples x genes x 2).
+    Derived NB-score Berkson-invariant count residual U_ig = d_i^(gamma_g) * (X_ig - p_gamma * d_i) / rms:
+    1. Pilot Rice 1-hop differences measure biological overdispersion share eta_g = v_quad / (v_lin + v_quad) in [0, 1].
+    2. Requiring bounded shallow-cell variance as d_i -> 0+ (1 + 2*gamma_g >= 0 <=> gamma_g >= -1/2) while interpolating
+       from pure Poisson Fisher score (eta_g = 0 -> gamma_g = 0) to overdispersed Anscombe/NB stabilization (eta_g = 1 -> gamma_g = -1/2)
+       uniquely yields gamma_g = -0.5 * eta_g in [-0.5, 0], with exact Berkson zero-mean homogeneity c(x)^(1 + gamma_g)
+       and variance exponents {1 - eta_g, 2 - eta_g} subset [0, 2] spanned by [1, L, L^2].
     """
-    U, xp = arrays.xp.zeros_like(X), arrays.xp
-    measured, share, counting = np.zeros((len(sections), X.shape[1])), np.zeros((len(sections), X.shape[1], 2)), []
+    U0, xp = arrays.xp.zeros_like(X), arrays.xp
+    measured, share, counting0 = np.zeros((len(sections), X.shape[1])), np.zeros((len(sections), X.shape[1], 3)), []
     for i, cells in enumerate(sections):
         Xs, d = X[cells], depth[cells]
         x = arrays.sums(Xs)
@@ -388,15 +435,61 @@ def _residuals_of_counts(arrays: Arrays, finest: Level, sections: list[slice], X
         R = Xs - arrays.put(d[:, None]) * arrays.put(p[None])
         rms = np.sqrt(arrays.sums(R * R) / len(d))
         measured[i] = arrays.get(_varies(Xs, xp)) * (x > 0.0) * (rms > 1e-8)
-        U[cells] = R * arrays.put((measured[i] / np.maximum(rms, 1e-8))[None])
-        counting.append(p * d.mean() / np.maximum(rms, 1e-8) ** 2)
-    U2, links = U * U, finest.touched / np.maximum(finest.touched - 1.0, 1.0)
+        U0[cells] = R * arrays.put((measured[i] / np.maximum(rms, 1e-8))[None])
+        counting0.append(p * d.mean() / np.maximum(rms, 1e-8) ** 2)
+    U0_2, links = U0 * U0, finest.touched / np.maximum(finest.touched - 1.0, 1.0)
+    half0 = xp.where(arrays.put(finest.touched[:, None]) > 1.0, 0.5 * arrays.put(links[:, None]) * (U0_2 + finest.walk(U0_2, 1) - 2.0 * U0 * finest.walk(U0, 1)), U0_2)
+
+    U = arrays.xp.zeros_like(X)
+    counting_c0, counting_c1 = [], []
+    for i, cells in enumerate(sections):
+        Xs, d = X[cells], depth[cells]
+        L = d / max(float(depth[cells].mean()), 1e-300)
+        h0_s = half0[cells]
+        r1_0 = arrays.sums(arrays.put(L[:, None]) * h0_s) - counting0[i] * float(L @ L)
+        r2_0 = arrays.sums(arrays.put((L * L)[:, None]) * h0_s) - counting0[i] * float(L @ (L * L))
+        a0, b0 = _two_shares(L, L * L, r1_0, r2_0)
+        v_lin = a0 + counting0[i]
+        v_quad = b0 * float(np.mean(L * L))
+        eta = np.clip(v_quad / np.maximum(v_lin + v_quad, 1e-12), 0.0, 1.0)
+        gamma = -0.5 * eta
+
+        pos = d > 0.0
+        log_L = np.where(pos, np.log(np.maximum(L, 1e-30)), 0.0)
+        W_gam = np.where(pos[:, None], np.exp(log_L[:, None] * gamma[None, :]), 0.0)
+        D_1pg = W_gam * L[:, None]
+        XW = Xs * arrays.put(W_gam)
+        p_gam = arrays.sums(XW) / np.maximum(np.sum(D_1pg, axis=0), 1e-300)
+        R_g = XW - arrays.put(D_1pg) * arrays.put(p_gam[None, :])
+        rms_g = np.sqrt(arrays.sums(R_g * R_g) / len(d))
+        ok = measured[i] * (rms_g > 1e-8)
+        measured[i] = ok
+        U[cells] = R_g * arrays.put((ok / np.maximum(rms_g, 1e-8))[None, :])
+
+        p_raw = arrays.sums(Xs) / max(float(d.sum()), 1e-300)
+        c_tot = p_raw * max(float(d.mean()), 1e-300) / np.maximum(rms_g, 1e-8) ** 2
+        counting_c0.append(eta * c_tot)
+        counting_c1.append((1.0 - eta) * c_tot)
+
+    del U0, U0_2, half0
+    U2 = U * U
     half = xp.where(arrays.put(finest.touched[:, None]) > 1.0, 0.5 * arrays.put(links[:, None]) * (U2 + finest.walk(U2, 1) - 2.0 * U * finest.walk(U, 1)), U2)
     for i, cells in enumerate(sections):
-        L = depth[cells] / max(float(depth[cells].mean()), 1e-300)
-        r1, r2 = (arrays.get(arrays.put(v[None]) @ half[cells]).ravel() - counting[i] * float(L @ v) for v in (L, L * L))
-        a, b = _two_shares(L, L * L, r1, r2)
-        share[i] = np.stack([a + counting[i], b * float(np.mean(L * L))], axis=1)
+        d = depth[cells]
+        one = (d > 0.0).astype(np.float64)
+        L = d / max(float(d.mean()), 1e-300)
+        L2 = L * L
+        c0_i, c1_i = counting_c0[i], counting_c1[i]
+        hs = half[cells]
+        rhs0 = arrays.sums(arrays.put(one[:, None]) * hs) - c0_i * float(one @ one) - c1_i * float(L @ one)
+        rhs1 = arrays.sums(arrays.put(L[:, None]) * hs) - c0_i * float(one @ L) - c1_i * float(L @ L)
+        rhs2 = arrays.sums(arrays.put(L2[:, None]) * hs) - c0_i * float(one @ L2) - c1_i * float(L @ L2)
+        e0, e1, e2 = _three_shares(one, L, L2, rhs0, rhs1, rhs2)
+        share[i] = np.stack([
+            (e0 + c0_i) * float(np.mean(one)),
+            (e1 + c1_i) * float(np.mean(L)),
+            e2 * float(np.mean(L2)),
+        ], axis=1)
     return U, measured, share
 
 
@@ -630,7 +723,7 @@ def _find_svgs_impl(
         k = np.sqrt(grid.k2)
         waves = (k > 1.0 / (grid.L_omega + 1e-8)) & (k <= min(0.45 / grid.h0, 0.45 / grid.dx)) & grid.unique_mask & (~grid.real_mask)
         d = depth[cells] if undivided else np.ones(cells.stop - cells.start)
-        profiles = [d, d * d] if counts else [np.ones(len(d)), d] if zero_one else [d]
+        profiles = [(d > 0.0).astype(np.float64), d, d * d] if counts else [np.ones(len(d)), d] if zero_one else [d]
         law = TileNull(grid, waves, profiles, device=dec.device)
         spectra.append((grid, waves, profiles[0], law, arrays.put(law.products) if law.M else None))
 

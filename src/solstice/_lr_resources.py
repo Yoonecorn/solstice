@@ -1,6 +1,8 @@
 """Built-in curated human and mouse consensus ligand-receptor signaling resources (zero network calls)."""
 from __future__ import annotations
 
+from itertools import product
+
 # Canonical literature consensus human ligand-receptor pairs (incl. heteromeric multi-subunit complexes
 # encoded with '_' as in CellChat / CellPhoneDB / LIANA+ / OmniPath). Zero external files or downloads.
 _HUMAN_LR_PAIRS: tuple[tuple[str, str], ...] = (
@@ -51,7 +53,7 @@ _HUMAN_LR_PAIRS: tuple[tuple[str, str], ...] = (
     # Immune Checkpoints, Co-stimulation & Antigen Presentation
     ("CD274", "PDCD1"), ("PDCD1LG2", "PDCD1"), ("CD80", "CD28"), ("CD80", "CTLA4"),
     ("CD86", "CD28"), ("CD86", "CTLA4"), ("ICOSLG", "ICOS"), ("LGALS9", "HAVCR2"),
-    ("LGALS9", "CD44"), ("LGALS9", "PTPRC"), ("LGALS9", "CD45"), ("PVR", "TIGIT"), ("PVR", "CD226"),
+    ("LGALS9", "CD44"), ("LGALS9", "PTPRC"), ("PVR", "TIGIT"), ("PVR", "CD226"),
     ("PVR", "CD96"), ("NECTIN2", "TIGIT"), ("NECTIN2", "CD226"), ("CD47", "SIRPA"),
     ("CD200", "CD200R1"), ("CD52", "SIGLEC10"), ("CD24", "SIGLEC10"), ("BTLA", "TNFRSF14"),
     ("HLA-A", "CD8A"), ("HLA-A", "CD8B"), ("HLA-B", "CD8A"), ("HLA-C", "CD8A"),
@@ -147,22 +149,23 @@ _HUMAN_LR_PAIRS: tuple[tuple[str, str], ...] = (
     ("AVP", "AVPR1A"), ("GHRH", "GHRHR"), ("NPPA", "NPR1"), ("NPPB", "NPR1"),
 )
 
-_MOUSE_SPECIAL = {
-    "HLA-A": "H2-K1", "HLA-B": "H2-D1", "HLA-C": "H2-L", "HLA-E": "H2-T23",
-    "HLA-G": "H2-Q1", "HLA-DRA": "H2-Aa", "HLA-DRB1": "H2-Ab1",
-    "HLA-DPA1": "H2-Ea", "HLA-DPB1": "H2-Eb1", "HLA-DQA1": "H2-Aa",
-    "HLA-DQB1": "H2-Ab1", "MICA": "Raet1a", "MICB": "Raet1b", "CXCL8": "Cxcl15",
+# Mouse orthologs (MGI symbols) of the human genes above that are not simply written the same way: all others are (Tgfb1 for TGFB1). Where mice have no such gene there is none, and
+# where they have several that do the same (insulin, interferon lambda) all are listed; of longer lists of recent copies, the one that is usually meant.
+_MOUSE_ORTHOLOGS: dict[str, tuple[str, ...]] = {
+    "AGTR1": ("Agtr1a",), "C5": ("Hc",), "CCL21": ("Ccl21a",), "CCL27": ("Ccl27a",), "CD24": ("Cd24a",), "CD8B": ("Cd8b1",), "CXCL6": ("Cxcl5",), "FASLG": ("Fasl",),
+    "FGF19": ("Fgf15",), "FLT3LG": ("Flt3l",), "ICOSLG": ("Icosl",), "IFNL1": ("Ifnl2", "Ifnl3"), "IL11RA": ("Il11ra1",), "IL4R": ("Il4ra",), "IL6R": ("Il6ra",),
+    "INS": ("Ins1", "Ins2"), "KITLG": ("Kitl",), "KLRB1": ("Klrb1b",), "LILRB1": ("Pirb",), "SERPINA1": ("Serpina1a",), "SIGLEC10": ("Siglecg",), "TNFRSF10A": ("Tnfrsf10b",),
+    "HLA-A": ("H2-K1",), "HLA-B": ("H2-D1",), "HLA-E": ("H2-T23",), "HLA-DQA1": ("H2-Aa",), "HLA-DQB1": ("H2-Ab1",), "HLA-DRA": ("H2-Ea",), "HLA-DRB1": ("H2-Eb1",),
+    **dict.fromkeys((
+        "CCL13", "CCL18", "CD58", "CLEC2B", "CXCL8", "HLA-C", "HLA-DPA1", "HLA-DPB1", "HLA-G", "LILRA4", "LILRB2", "MICA", "MICB", "NCR3", "NCR3LG1", "ULBP2", "XCL2",
+    ), ()),
 }
 
 
-def _to_mouse_symbol(sym: str) -> str:
-    if "_" in sym:
-        return "_".join(_to_mouse_symbol(part) for part in sym.split("_"))
-    if sym in _MOUSE_SPECIAL:
-        return _MOUSE_SPECIAL[sym]
-    if not sym:
-        return sym
-    return sym[0].upper() + sym[1:].lower()
+def _to_mouse(entity: str) -> list[str]:
+    """The mouse genes, or complexes of them, that stand for a human one."""
+    parts = [_MOUSE_ORTHOLOGS.get(gene, (gene[:1] + gene[1:].lower(),)) for gene in entity.split("_")]
+    return ["_".join(genes) for genes in product(*parts)]
 
 
 def get_lr_resource(resource: str) -> list[tuple[str, str]]:
@@ -171,12 +174,5 @@ def get_lr_resource(resource: str) -> list[tuple[str, str]]:
     if key in ("human", "hsapiens", "homo_sapiens", "consensus", "consensus_human"):
         return list(_HUMAN_LR_PAIRS)
     if key in ("mouse", "mmusculus", "mus_musculus", "consensus_mouse"):
-        seen: set[tuple[str, str]] = set()
-        out: list[tuple[str, str]] = []
-        for l_g, r_g in _HUMAN_LR_PAIRS:
-            pair = (_to_mouse_symbol(l_g), _to_mouse_symbol(r_g))
-            if pair not in seen:
-                seen.add(pair)
-                out.append(pair)
-        return out
+        return list(dict.fromkeys(pair for ligand, receptor in _HUMAN_LR_PAIRS for pair in product(_to_mouse(ligand), _to_mouse(receptor))))
     raise ValueError(f"Unknown built-in L-R resource {resource!r}. Supported: 'human', 'mouse'.")

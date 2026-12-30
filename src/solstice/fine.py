@@ -44,8 +44,13 @@ def next_max(seen: list[float]) -> float:
 def depth_law(Z: np.ndarray, depth: np.ndarray, z: np.ndarray) -> tuple[float, float, float]:
     """
     How signal and noise of a cell depend on its depth: signal ~ depth^g, variance of the noise ~ depth^b (maximum likelihood, domains z given).
-    Returns b, g and the reference: mean logarithm of the depth.
+    Returns b, g and the reference: mean logarithm of the depth. An empty cell has neither signal nor noise and tells nothing about them.
     """
+    there = depth > 0.0
+    if not there.any():
+        return 0.0, 0.0, 0.0
+    if not there.all():
+        Z, depth, z = Z[there], depth[there], z[there]
     pick = slice(None, None, max(1, len(z) // 50_000))
     ref = float(np.mean(np.log(np.maximum(depth, 1.0))))
     Z, z, ld = Z[pick], np.unique(z[pick], return_inverse=True)[1].ravel(), np.log(np.maximum(depth[pick], 1.0)) - ref
@@ -68,8 +73,8 @@ def depth_scales(law: tuple[float, float, float] | None, depth: np.ndarray) -> t
     if law is None:
         return np.ones(len(depth)), np.ones(len(depth))
     b, g, ref = law
-    ld = np.log(np.maximum(depth, 1.0)) - ref
-    return np.exp(-0.5 * b * ld), np.exp((g - 0.5 * b) * ld)
+    ld, there = np.log(np.maximum(depth, 1.0)) - ref, depth > 0.0
+    return np.where(there, np.exp(-0.5 * b * ld), 0.0), np.where(there, np.exp((g - 0.5 * b) * ld), 0.0)
 
 
 def contrasts(Z: np.ndarray, s: np.ndarray, z: np.ndarray) -> np.ndarray:
@@ -321,33 +326,60 @@ def _mixtures(Z: np.ndarray, s: np.ndarray, z: np.ndarray, m: np.ndarray, t: _Co
     return T, P
 
 
+class _PermutedRows:
+    """Zero-copy row-permuted view over a dense matrix X (`X[perm[ix]]` materialized only on requested subset `ix`)."""
+    def __init__(self, base: np.ndarray, perm: np.ndarray):
+        self.base = base
+        self.perm = perm
+        self.shape = base.shape
+        self.dtype = base.dtype
+
+    def __getitem__(self, ix):
+        return self.base[self.perm[ix]]
+
+
 class _Cells:
     """Whitened cells, domain profiles m, and the chance P[k, j] that a cell of domain k has the profile of domain j."""
 
-    def __init__(self, Z, s, z, K, t=None, T=None, m=None, P=None):
+    def __init__(self, Z, s, z, K, t=None, T=None, m=None, P=None, need_stats: bool = True, need_rho: bool = True):
         if T is None:
             n = len(z)
             H = sp.csr_matrix((np.ones(n), (z, np.arange(n))), shape=(K, n))
             m = np.asarray(H @ (s[:, None] * Z)) / np.maximum(np.asarray(H @ (s * s)).ravel(), 1e-9)[:, None]
             T, P = _mixtures(Z, s, z, m, t)
             m = m @ T
-        self.T, self.m, self.P, self.X, self.s, self.z = T, m, P, Z @ T, s, z
-        # A cell can also be an odd one that belongs nowhere: no cost counts for more than the strangest of so many cells would have in the
-        # farthest of the other domains.
+        self.T, self.m, self.P, self.s, self.z = T, m, P, s, z
+        self._perm = None
+        if not need_stats and T is not None:
+            # Used only to extract (T, m, P) for self.first: skip allocating 640 MB self.X and 640 MB self.rho!
+            self.X = self.most = self.own = self.odd = self.rho = None
+            return
+        self.X = Z @ T
         apart = np.sqrt(max(float(np.max(np.einsum("ij,ij->i", m - a, m - a))) for a in m))
         self.most = 0.5 * (s * apart + np.sqrt(chi2.isf(1.0 / max(len(z), 2), m.shape[1]))) ** 2
+        if not need_stats:
+            self.own = self.odd = self.rho = None
+            return
 
-        def some(b: slice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        def some(b: slice):
             D = _half_squares(self.X[b], s[b], m)
             r = P[z[b]] * np.exp(D.min(axis=1, keepdims=True) - D)
             total = np.maximum(r.sum(axis=1), 1e-300)
+            own_b = self._count_for(D.min(axis=1) - np.log(total), b)
+            if not need_rho:
+                return own_b, None, None
             rho = self.X[b] - s[b, None] * ((r / total[:, None]) @ m)
             far = 0.5 * np.einsum("ij,ij->i", rho, rho)
             odd = self._count_for(far, b)
-            return self._count_for(D.min(axis=1) - np.log(total), b), odd, rho * np.sqrt(odd / np.maximum(far, 1e-300))[:, None]
+            return own_b, odd, rho * np.sqrt(odd / np.maximum(far, 1e-300))[:, None]
 
-        # cost of every cell where it is, and how it deviates from what it is most likely to be there
-        self.own, self.odd, self.rho = (np.concatenate(q) for q in zip(*share_out(some, blocks_of(len(z)))))
+        parts = share_out(some, blocks_of(len(z)))
+        self.own = np.concatenate([q[0] for q in parts])
+        if need_rho:
+            self.odd = np.concatenate([q[1] for q in parts])
+            self.rho = np.concatenate([q[2] for q in parts])
+        else:
+            self.odd = self.rho = None
 
     def _count_for(self, cost: np.ndarray, ix=slice(None)) -> np.ndarray:
         most = self.most[ix] if cost.ndim == 1 else self.most[ix][:, None]
@@ -357,12 +389,17 @@ class _Cells:
         """The same tissue (Z: its cells before whitening) with these cells as one more domain."""
         z = self.z.copy()
         z[cells] = len(self.m)
-        return _Cells(Z, self.s, z, len(self.m) + 1, t)
+        return _Cells(Z, self.s, z, len(self.m) + 1, t, need_rho=False)
 
     def shuffled(self, p: np.ndarray) -> "_Cells":
         o = object.__new__(_Cells)
         o.__dict__.update(self.__dict__)
-        o.X, o.s, o.rho, o.own, o.odd, o.most = self.X[p], self.s[p], self.rho[p], self.own[p], self.odd[p], self.most[p]
+        base_x = self.X.base if isinstance(self.X, _PermutedRows) else self.X
+        p_eff = self.X.perm[p] if isinstance(self.X, _PermutedRows) else p
+        o.X = _PermutedRows(base_x, p_eff)
+        o._perm = p
+        o.s, o.own, o.odd, o.most = self.s[p], self.own[p], self.odd[p], self.most[p]
+        o.rho = _PermutedRows(self.rho.base if isinstance(self.rho, _PermutedRows) else self.rho, p_eff) if self.rho is not None else None
         return o
 
     def cost(self, m: np.ndarray, ix=slice(None), more=1.0) -> np.ndarray:
@@ -407,9 +444,23 @@ def _pieces_worth(c: _Cells, t: _Contacts, ix: np.ndarray, cost: np.ndarray, who
 
 
 def _seeds(c: _Cells, t: _Contacts) -> np.ndarray:
-    """How strongly a cell and its contacts deviate together: products between different cells only."""
-    v = t.B @ (c.s[:, None] * c.rho)
-    return (np.einsum("ij,ij->i", v, v) - t.B @ (2.0 * c.s**2 * c.odd)) / np.maximum(t.B @ (c.s**2), 1e-12)
+    """How strongly a cell and its contacts deviate together: products between different cells only (block-streamed, zero 1.28 GiB dense copy!)."""
+    if t.n <= 8192 and not isinstance(c.rho, _PermutedRows):
+        v = t.B @ (c.s[:, None] * c.rho)
+        return (np.einsum("ij,ij->i", v, v) - t.B @ (2.0 * c.s**2 * c.odd)) / np.maximum(t.B @ (c.s**2), 1e-12)
+
+    def _blk_seed(b: slice) -> np.ndarray:
+        lo_p, hi_p = t.B.indptr[b.start], t.B.indptr[b.stop]
+        cols = t.B.indices[lo_p:hi_p]
+        u_cols, inv = np.unique(cols, return_inverse=True)
+        inv = inv.ravel()
+        B_loc = sp.csr_matrix((t.B.data[lo_p:hi_p], inv, t.B.indptr[b.start : b.stop + 1] - lo_p), shape=(b.stop - b.start, len(u_cols)))
+        sr_u = c.s[u_cols, None] * c.rho[u_cols]
+        vb = B_loc @ sr_u
+        s2_u = c.s[u_cols] ** 2
+        return (np.einsum("ij,ij->i", vb, vb) - B_loc @ (2.0 * s2_u * c.odd[u_cols])) / np.maximum(B_loc @ s2_u, 1e-12)
+
+    return np.concatenate(share_out(_blk_seed, blocks_of(t.n, 16384)))
 
 
 def _grow(c: _Cells, t: _Contacts, start: np.ndarray, free: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
@@ -448,19 +499,28 @@ def _grow(c: _Cells, t: _Contacts, start: np.ndarray, free: np.ndarray) -> tuple
 
 
 def _parts(c: _Cells, groups: np.ndarray, price: float, most: int = 3) -> list[np.ndarray]:
-    """
-    Domains that differ less than others can end up as one, although some map tells them apart. For every domain that group of a map inside it which needs
-    a profile of its own most, if every cell may instead have the profile of any domain; the cells of the few best that are worth the price of a profile.
-    groups: group of every cell (rows) in every map, numbered through all maps.
-    """
     K, M = len(c.m), int(groups.max()) + 1
-    more = _half_squares(c.X, c.s, c.m).min(axis=1) - 0.5 * np.einsum("ij,ij->i", c.X, c.X)
-    F = np.hstack([c.s[:, None] * c.X, (c.s * c.s)[:, None], more[:, None]])
-
-    def of_map(g: np.ndarray) -> np.ndarray:
-        return np.asarray(sp.csr_matrix((np.ones(len(g)), (c.z * M + g, np.arange(len(g)))), shape=(K * M, len(g))) @ F)
-
-    sums = sum(share_out(of_map, list(groups.T)))
+    n = len(c.z)
+    if n <= 16384:
+        more = _half_squares(c.X, c.s, c.m).min(axis=1) - 0.5 * np.einsum("ij,ij->i", c.X, c.X)
+        F = np.hstack([c.s[:, None] * c.X, (c.s * c.s)[:, None], more[:, None]])
+        def of_map(g: np.ndarray) -> np.ndarray:
+            return np.asarray(sp.csr_matrix((np.ones(len(g)), (c.z * M + g, np.arange(len(g)))), shape=(K * M, len(g))) @ F)
+        sums = sum(share_out(of_map, list(groups.T)))
+    else:
+        def of_block(b: slice) -> np.ndarray:
+            Xb, sb, zb, gb = c.X[b], c.s[b], c.z[b], groups[b]
+            more_b = _half_squares(Xb, sb, c.m).min(axis=1) - 0.5 * np.einsum("ij,ij->i", Xb, Xb)
+            Fb = np.hstack([sb[:, None] * Xb, (sb * sb)[:, None], more_b[:, None]])
+            acc = np.zeros((K * M, Fb.shape[1]), dtype=np.float64)
+            m_b = len(zb)
+            ar_b = np.arange(m_b)
+            ones_b = np.ones(m_b)
+            zM = zb * M
+            for col_j in range(gb.shape[1]):
+                acc += np.asarray(sp.csr_matrix((ones_b, (zM + gb[:, col_j], ar_b)), shape=(K * M, m_b)) @ Fb)
+            return acc
+        sums = sum(share_out(of_block, blocks_of(n, 32768)))
     gain = (sums[:, -1] + 0.5 * np.einsum("ij,ij->i", sums[:, :-2], sums[:, :-2]) / np.maximum(sums[:, -2], 1e-12)).reshape(K, M)
     best = sorted(((float(gain[k, g]), k, int(g)) for k, g in enumerate(gain.argmax(axis=1)) if gain[k, g] > price), reverse=True)
     return [np.flatnonzero((c.z == k) & np.any(groups == g, axis=1)) for _, k, g in best[:most]]
@@ -533,13 +593,22 @@ class _Border:
         n = len(z)
         H = sp.csr_matrix((np.ones(n), (np.arange(n), z)), shape=(n, K))
         ss = np.maximum(np.asarray(H.T @ (s * s)).ravel(), 1e-9)
-        m = np.asarray(H.T @ (s[:, None] * Z)) / ss[:, None]
-        rho = Z - s[:, None] * m[z]
-        w, V = np.linalg.eigh(rho.T @ rho / n)
+        if n <= 16384:
+            m = np.asarray(H.T @ (s[:, None] * Z)) / ss[:, None]
+            rho = Z - s[:, None] * m[z]
+            cov_r = rho.T @ rho / n
+        else:
+            m_sum = np.zeros((K, Z.shape[1]), dtype=np.float64)
+            for b in blocks_of(n, 32768):
+                m_sum += np.asarray(H[b].T @ (s[b, None] * Z[b]))
+            m = m_sum / ss[:, None]
+            cov_r = sum(share_out(lambda b: (rb := Z[b] - s[b, None] * m[z[b]]).T @ rb, blocks_of(n, 32768))) / n
+        w, V = np.linalg.eigh(cov_r)
         T = V / np.sqrt(np.maximum(w, 1e-9 * max(float(w[-1]), 1e-300)))
         _, d, Vt = np.linalg.svd((m - m.mean(axis=0)) @ T, full_matrices=False)
         self.T = T @ Vt[d > 1e-6 * max(float(d[0]), 1e-300)].T             # only the directions in which the domains differ
-        self.m, rho = m @ self.T, rho @ self.T
+        self.m = m @ self.T
+        rho = (Z @ self.T) - s[:, None] * self.m[z]
         X = Z @ self.T
         # steps: high-passed cells against high-passed domains, with the domains of the contacts as instruments
         E = H.toarray()
@@ -744,8 +813,9 @@ class FineStep:
             self._at = Z, Z_free, s, t, z, A
             return self
         self.pull = t.pull = t.likely_pull(Z_free, s, z, A.shape[1], borders=False)
-        c = _Cells(Z, s, z, A.shape[1], t)
-        self.first = c.T, c.m, c.P
+        c0 = _Cells(Z, s, z, A.shape[1], t, need_stats=False, need_rho=False)
+        self.first = c0.T, c0.m, c0.P
+        del c0
         z, A = self._structures(Z, Z_free, s, t, z, A, groups, strata)
         z, A = self._unneeded(Z, Z_free, s, t, z, A)
         self._at = Z, Z_free, s, t, z, A
@@ -768,7 +838,7 @@ class FineStep:
         if Z.shape[1] == 0:
             return z
         z = self._borders(Z, Z_free, s, t, z, A)
-        c = _Cells(Z, s, z, A.shape[1], t)
+        c = _Cells(Z, s, z, A.shape[1], t, need_rho=False)
         self.last = c.T, c.m, c.P
         z_out = settle(coords, t.W, c)
         self.probs_ = self._posteriors(c, t.W, z_out, self.pull)
@@ -799,8 +869,8 @@ class FineStep:
         """Structures, best first."""
         rng, free, K = np.random.default_rng([3, 717]), np.ones(t.n, dtype=bool), A.shape[1]
         level, c, price = None, None, _price(Z.shape[1], t.n)
-        most = K if self.add else 64                                  # more small structures than domains: not a tissue of domains
-        for _ in range(64):
+        most = K if self.add else max(64, K)                          # more small structures than domains: not a tissue of domains
+        for _ in range(max(64, 2 * K)):                               # as many again may be looked at and turned down
             if len(self.steps) >= most:
                 break
             if c is None:
@@ -809,6 +879,8 @@ class FineStep:
                 cand = _Candidates(c, t, free, _parts(c, groups, price))
             if level is None:            # what the best structure of a shuffled tissue is worth, and the price of a profile
                 level = next_max([max(_Candidates(c.shuffled(p), t, free).best()[0], 0.0) for p in turns]) + price
+                c.rho = None
+                c.odd = None
             gain, m, core = cand.best()
             if not gain > level:
                 break
@@ -834,10 +906,10 @@ class FineStep:
     def _unneeded(self, Z, Z_free, s, t: _Contacts, z, A) -> tuple[np.ndarray, np.ndarray]:
         """Where the number of domains is not given, one that is worth less than its profile costs is none."""
         while self.add and A.shape[1] > 1:
-            k = _least_supported(_Cells(Z_free, s, z, A.shape[1], t), t, A.shape[1], _price(Z.shape[1], t.n))[1]
+            k = _least_supported(_Cells(Z_free, s, z, A.shape[1], t, need_rho=False), t, A.shape[1], _price(Z.shape[1], t.n))[1]
             if k < 0:
                 break
-            c = _Cells(Z, s, z, A.shape[1], t)
+            c = _Cells(Z, s, z, A.shape[1], t, need_stats=False, need_rho=False)
             self.steps.append(("less", (c.T, c.m, c.P), k))
             z, A = _apply(self.steps[-1], Z, s, t, z, A)
         return z, A

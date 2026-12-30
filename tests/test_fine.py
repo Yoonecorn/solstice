@@ -111,6 +111,39 @@ def test_depth_law_gives_every_cell_the_same_noise():
     assert np.all(depth_scales(None, depth)[0] == 1.0)
 
 
+def test_empty_cells_tell_nothing_of_how_noise_follows_depth():
+    rng = np.random.default_rng(4)
+    depth, z = np.exp(rng.normal(5.0, 1.0, 3000)), np.arange(3000) % 3
+    Z = np.sqrt(depth / 150.0)[:, None] * 2.0 * np.eye(3)[z] + rng.normal(size=(3000, 3))
+    law = depth_law(Z, depth, z)
+    more = np.r_[depth, np.zeros(900)]
+    assert np.allclose(depth_law(np.vstack([Z, np.zeros((900, 3))]), more, np.r_[z, z[:900]]), law)
+    even, s = depth_scales(law, more)
+    assert np.all(even[3000:] == 0.0) and np.all(s[3000:] == 0.0) and even[:3000].min() > 0.0 and depth_law(Z, np.zeros(3000), z) == (0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize("empty", ["a strip", "every third"])
+def test_cells_without_a_molecule_do_no_harm(empty):
+    """A dead corner of the slide, or here and there a cell in which nothing was found: fit() and transform() give the others their domains all the same."""
+    from sklearn.metrics import adjusted_rand_score
+
+    from solstice import SOLSTICE
+
+    rng, side = np.random.default_rng(31), 40
+    c = np.column_stack(np.divmod(np.arange(side * side), side)).astype(float) + rng.normal(0.0, 0.05, (side * side, 2))
+    y = np.minimum((c[:, 0].clip(0) / side * 4).astype(int), 3)
+    P = np.tile(rng.gamma(0.7, 1.0, 120) + 0.05, (4, 1))
+    for q in range(4):
+        P[q, q * 30 : (q + 1) * 30] *= 4.0
+    there = c[:, 1] > 12.0 if empty == "a strip" else rng.random(len(c)) > 1.0 / 3.0
+    X = sp.csr_matrix(rng.poisson(60.0 * there[:, None] * (P / P.sum(axis=1, keepdims=True))[y]).astype(np.float32))
+    for k in (4, None):
+        m = SOLSTICE(device="cpu", seed=0)
+        r = m.fit(X, c, n_domains=k)
+        assert adjusted_rand_score(y[there], r.domains[there]) > 0.9 and np.all(np.isfinite(r.confidence))
+        assert np.array_equal(m.transform(X, c).domains, r.domains)
+
+
 def test_chance_levels():
     rng = np.random.default_rng(1)
     for n in (4, 8):

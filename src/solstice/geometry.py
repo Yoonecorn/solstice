@@ -6,15 +6,16 @@ Universal Production Architecture:
   - 2D (N <= 2,000,000): Exact 2D Gabriel-pruned Delaunay complex with barycentric
     cell areas star0 and non-negative clamped cotangent weights star1 >= 0,
     enforcing Neumann no-flux boundaries across tissue tears and empty lumina.
-  - 3D (N <= 60,000): Native 3D Gabriel-pruned Delaunay tetrahedralization with
-    exact 3D barycentric tetrahedral volumes and 3D FEM dihedral-cotangent stiffness.
+  - 3D of any size (and 2D N > 2,000,000): the same Gabriel-pruned Delaunay complex, found tile by
+    tile in linear memory (_delaunay_in_tiles), with 3D FEM dihedral-cotangent stiffness and
+    barycentric volumes; bit for bit the same however the tissue is divided into tiles.
   - Anisotropic 3D Serial Sections (discrete z-planes with gap > 2.2 * h0_xy):
     Exact 2D DEC per section coupled across adjacent sections via finite-volume
     prism conductance (star0_2d / dz) and exact slab volumes (star0_2d * dz_local).
   - Multi-Sample / Multi-Donor Cohorts (samples=...): Exact block-diagonal complex
     with per-sample spacing h0_s (zero cross-sample edge leakage even on shared frames).
-  - Ultra-Large-N (2D N > 2M; 3D N > 60k): Symmetric, row-order-invariant, float64-centered
-    void-pruned finite-volume complex (k=8 in 2D, k=14 in 3D).
+  - Scattered cells without any tissue between them, or operator="knn_fv": void-pruned
+    finite-volume complex of nearest neighbours (k=8 in 2D, k=14 in 3D).
   - Scale-Robust Multilevel Aggregation AMG-PCG (CPU & CUDA): O(1) iterations from
     1 to 128+ cell spacings with explicit convergence verification on exit.
 """
@@ -25,7 +26,11 @@ import scipy.sparse as sp
 from scipy.fft import fftfreq, rfftfreq, rfftn
 from scipy.spatial import Delaunay, cKDTree
 from .canonical import canonical_cell_order, _site_scales
-from .solver import Smoother, cores, to_card, torch, use_threads
+from .solver import Smoother, blocks_of, cores, share_out, to_card, torch, use_threads
+
+_QUERIES = 262_144                                                                          # places looked up at once: memory only
+_TILE = 16_384                                                                              # sites triangulated at once: memory and time only
+_GRAIN = 2.0**-20                                                                           # what places are rounded to in the frame of the tissue, in units of the spacing of its cells
 
 
 def resolve_device(device: str = "auto") -> str:
@@ -36,6 +41,40 @@ def resolve_device(device: str = "auto") -> str:
     if device == "cuda" and (torch is None or not torch.cuda.is_available()):
         return "cpu"
     return device
+
+
+def _nearest_site(tree: cKDTree, places, n: int, rank: int = 1) -> np.ndarray:
+    """Distance from each of n places to the site that is nearest to it (rank 2: to the next one, for the sites themselves); places(b): those of a block."""
+    out = np.empty(n, dtype=np.float64)
+    for b in blocks_of(n, _QUERIES) if n else ():
+        out[b] = tree.query(places(b), k=(rank,), workers=cores())[0].ravel()
+    return out
+
+
+def _over_copies(site: np.ndarray, n_sites: int, edges: np.ndarray, elen: np.ndarray, weight: np.ndarray, d_floor: float, tie: float):
+    """
+    A complex over distinct sites, given to all cells that share them. site: of every cell. The weight of an edge is divided among the pairs of cells at its ends, and the cells of one
+    site are tied to each other by `tie`, divided among those that each of them has beside it.
+    """
+    o, many = np.argsort(site, kind="stable"), np.bincount(site, minlength=n_sites)
+    first = np.cumsum(many) - many
+
+    def pairs(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        size = many[a] * many[b]
+        of = np.repeat(np.arange(len(a)), size)
+        at = np.arange(len(of)) - np.repeat(np.cumsum(size) - size, size)
+        return of, o[first[a[of]] + at // many[b[of]]], o[first[b[of]] + at % many[b[of]]]
+
+    of, i, j = pairs(edges[:, 0], edges[:, 1])
+    shared = np.flatnonzero(many > 1)
+    at_one, p, q = pairs(shared, shared)
+    once = p < q
+    at_one, p, q = at_one[once], p[once], q[once]
+    ends = np.column_stack([np.concatenate([np.minimum(i, j), p]), np.concatenate([np.maximum(i, j), q])]).astype(np.int64)
+    return (
+        ends, np.concatenate([elen[of], np.full(len(p), d_floor)]),
+        np.concatenate([weight[of] / (many[edges[of, 0]] * many[edges[of, 1]]), tie / (many[shared[at_one]] - 1.0)]),
+    )
 
 
 def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
@@ -50,34 +89,7 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
         edges_u, elen_u, star0_u, star1_u, area_u, perim_u = _exact_delaunay_2d(uniq_c, h0, r_char)
         inv_orig = np.empty(N, dtype=np.int64)
         inv_orig[ord_c] = inv_ord
-        groups = [[] for _ in range(len(uniq_c))]
-        for idx_i in range(N):
-            groups[int(inv_orig[idx_i])].append(idx_i)
-        d_floor = max(1e-3 * h0, 1e-300)
-        eu_list, ev_list, el_list, s1_list = [], [], [], []
-        for k_e in range(len(edges_u)):
-            ga = groups[int(edges_u[k_e, 0])]
-            gb = groups[int(edges_u[k_e, 1])]
-            w_split = float(star1_u[k_e]) / float(len(ga) * len(gb))
-            el_e = float(elen_u[k_e])
-            for ia in ga:
-                for ib in gb:
-                    eu_list.append(min(ia, ib))
-                    ev_list.append(max(ia, ib))
-                    el_list.append(el_e)
-                    s1_list.append(w_split)
-        for grp in groups:
-            if len(grp) > 1:
-                w_dup = 1.0 / float(len(grp) - 1)
-                for a_i in range(len(grp)):
-                    for b_i in range(a_i + 1, len(grp)):
-                        eu_list.append(min(grp[a_i], grp[b_i]))
-                        ev_list.append(max(grp[a_i], grp[b_i]))
-                        el_list.append(d_floor)
-                        s1_list.append(w_dup)
-        edges_exp = np.column_stack([np.asarray(eu_list, dtype=np.int64), np.asarray(ev_list, dtype=np.int64)])
-        elen_exp = np.asarray(el_list, dtype=np.float64)
-        star1_exp = np.asarray(s1_list, dtype=np.float64)
+        edges_exp, elen_exp, star1_exp = _over_copies(inv_orig, len(uniq_c), edges_u, elen_u, star1_u, max(1e-3 * h0, 1e-300), 1.0)
         star0_exp = star0_u[inv_orig] / cnt_u[inv_orig].astype(np.float64)
         return edges_exp, elen_exp, star0_exp, star1_exp, area_u, perim_u
 
@@ -92,46 +104,52 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
             raise ValueError(f"2D spatial coordinates could not be triangulated: {exc}") from exc
 
     simplices = ord_c[tri.simplices]
-    p0, p1, p2 = coords2d[simplices[:, 0]], coords2d[simplices[:, 1]], coords2d[simplices[:, 2]]
+    del tri
     e01, e12, e20 = simplices[:, [0, 1]], simplices[:, [1, 2]], simplices[:, [2, 0]]
     all_e = np.sort(np.vstack([e01, e12, e20]), axis=1)
-    # Fast int64 edge deduplication (3-5x faster than np.unique(axis=0) at N=1M-2M!)
+    del e01, e12, e20
     pack = all_e[:, 0].astype(np.int64) * N + all_e[:, 1].astype(np.int64)
-    _, uniq_i = np.unique(pack, return_index=True)
+    _, uniq_i, inv_pack = np.unique(pack, return_index=True, return_inverse=True)
+    inv_pack = inv_pack.ravel()
     edges = all_e[uniq_i]
+    n_uniq_e = len(edges)
+    del pack, all_e, uniq_i
 
     elen = np.linalg.norm(coords2d[edges[:, 1]] - coords2d[edges[:, 0]], axis=1)
     tree = cKDTree(coords2d)
-    mid = 0.5 * (coords2d[edges[:, 0]] + coords2d[edges[:, 1]])
-    dm, _ = tree.query(mid, k=1, workers=cores())
+    dm = _nearest_site(tree, lambda b: 0.5 * (coords2d[edges[b, 0]] + coords2d[edges[b, 1]]), len(edges))
 
     # Local adaptive endpoint scale: preserves global void/lumen pruning across dense walls (min endpoint scale)
     # while keeping diffuse subpopulations (<5% of cells) fully connected at their own local spacing.
-    d_nn1, _ = tree.query(coords2d, k=(2,), workers=cores())
-    h_loc = d_nn1.ravel()
+    h_loc = _nearest_site(tree, lambda b: coords2d[b], N, 2)
+    del tree
     void_cut_glob = max(1.5 * r_char, 2.2 * h0)
     h_min_e = np.minimum(h_loc[edges[:, 0]], h_loc[edges[:, 1]])
     void_cut_e = np.maximum(void_cut_glob, 2.2 * h_min_e)
     h_short_e = np.maximum(h0, h_min_e)
     is_gabriel = dm >= 0.48 * elen
     keep = (elen <= void_cut_e) & (is_gabriel | (elen <= 1.5 * h_short_e))
+    del dm, h_min_e, void_cut_e, h_short_e, is_gabriel
     edges = edges[keep]
     elen = np.maximum(elen[keep], max(1e-3 * h0, 1e-300))
 
-    e_tri_u = np.concatenate([simplices[:, 0], simplices[:, 1], simplices[:, 2]])
-    e_tri_v = np.concatenate([simplices[:, 1], simplices[:, 2], simplices[:, 0]])
-    opp = np.concatenate([simplices[:, 2], simplices[:, 0], simplices[:, 1]])
-    du = coords2d[e_tri_u] - coords2d[opp]
-    dv = coords2d[e_tri_v] - coords2d[opp]
-    dot_uv = np.sum(du * dv, axis=1)
-    cross_uv = np.abs(du[:, 0] * dv[:, 1] - du[:, 1] * dv[:, 0])
-    cot = np.clip(dot_uv / np.maximum(cross_uv, max(1e-12 * h0 * h0, 1e-300)), 0.0, 20.0)
-    eu, ev = np.minimum(e_tri_u, e_tri_v), np.maximum(e_tri_u, e_tri_v)
-    W_cot = sp.csr_matrix((0.5 * cot, (eu, ev)), shape=(N, N))
-    if len(edges) > 0:
-        star1 = np.maximum(np.asarray(W_cot[edges[:, 0], edges[:, 1]]).ravel(), 0.05)
-    else:
-        star1 = np.empty(0, dtype=np.float64)
+    # Exact 0-ULP cotangent accumulation via inv_pack bincount (every planar Delaunay edge has <= 2 triangles,
+    # and IEEE-754 float64 addition of two terms is strictly commutative -> zero W_cot CSR allocation!):
+    p0, p1, p2 = coords2d[simplices[:, 0]], coords2d[simplices[:, 1]], coords2d[simplices[:, 2]]
+    n_tri = len(simplices)
+    cot_sum = np.zeros(n_uniq_e, dtype=np.float64)
+    c_fl = max(1e-12 * h0 * h0, 1e-300)
+    for idx_k, (pa, pb, po) in enumerate(((p0, p1, p2), (p1, p2, p0), (p2, p0, p1))):
+        du = pa - po
+        dv = pb - po
+        dot_uv = du[:, 0] * dv[:, 0] + du[:, 1] * dv[:, 1]
+        cross_uv = np.abs(du[:, 0] * dv[:, 1] - du[:, 1] * dv[:, 0])
+        cot_k = 0.5 * np.clip(dot_uv / np.maximum(cross_uv, c_fl), 0.0, 20.0)
+        cot_sum += np.bincount(inv_pack[idx_k * n_tri : (idx_k + 1) * n_tri], weights=cot_k, minlength=n_uniq_e)
+        del du, dv, dot_uv, cross_uv, cot_k
+    del inv_pack
+    star1 = np.maximum(cot_sum[keep], 0.05) if len(edges) > 0 else np.empty(0, dtype=np.float64)
+    del cot_sum, keep
 
     tri_area = 0.5 * np.abs((p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1]))
     e_max_tri = np.maximum.reduce([
@@ -160,6 +178,24 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     else:
         perim = 4.0 * np.sqrt(area)
     return edges, elen, star0, star1, area, perim
+
+
+
+def _along_stack(c: np.ndarray) -> np.ndarray | None:
+    """
+    A stack of serial sections (centred, 3D), however it lies in space, turned so that its sections lie across the third axis; None if it is no stack. Neighbours lie in the same section:
+    the direction in which the steps between them have least extent, each counting for less the longer it is, is the one that the sections are stacked along.
+    """
+    if len(c) < 8:                                                                          # a stack has two sections or more, of four cells or more
+        return None
+    d, near = cKDTree(c).query(c, k=min(7, len(c)), workers=cores())
+    if not np.any(d[:, 1] > 0.0):
+        return None
+    step = (c[near[:, 1:]] - c[:, None]).reshape(-1, 3)
+    w = np.exp(-np.einsum("ij,ij->i", step, step) / float(np.median(d[d[:, 1] > 0.0, 1])) ** 2)
+    V = np.linalg.eigh((w[:, None] * step).T @ step)[1][:, ::-1]
+    turned = c @ (V * [1.0, np.sign(np.linalg.det(V)), 1.0])
+    return turned if _detect_serial_sections_3d(turned, _site_scales(turned)[0]) is not None else None
 
 
 def _detect_serial_sections_3d(coords3d: np.ndarray, h0_xy: float):
@@ -261,146 +297,166 @@ def _serial_section_dec_3d(coords3d: np.ndarray, uniq_z: np.ndarray, z_inv: np.n
     return edges, elen, star0_3d, star1, vol, surf
 
 
-def _exact_delaunay_3d(coords3d: np.ndarray, h0: float, r_char: float):
-    """Native 3D Gabriel-pruned Delaunay tetrahedral complex with exact 3D FEM stiffness & volumes, built in canonical order: no sum depends on the order of the cells."""
-    N = coords3d.shape[0]
-    order = canonical_cell_order(coords3d)
-    c_ord = coords3d[order]
-    # Exact symmetric handling of duplicate 3D coordinates (mirroring 2D unique-site triangulation + expansion)
-    uniq_c, inv_ord, cnt_u = np.unique(c_ord, axis=0, return_inverse=True, return_counts=True)
-    if len(uniq_c) < N and len(uniq_c) >= 5:
-        edges_u, elen_u, star0_u, star1_u, vol_u, surf_u, used_fb = _exact_delaunay_3d(uniq_c, h0, r_char)
-        inv_orig = np.empty(N, dtype=np.int64)
-        inv_orig[order] = inv_ord
-        groups = [[] for _ in range(len(uniq_c))]
-        for idx_i in range(N):
-            groups[int(inv_orig[idx_i])].append(idx_i)
-        d_floor = max(1e-3 * h0, 1e-300)
-        eu_list, ev_list, el_list, s1_list = [], [], [], []
-        for k_e in range(len(edges_u)):
-            ga = groups[int(edges_u[k_e, 0])]
-            gb = groups[int(edges_u[k_e, 1])]
-            w_split = float(star1_u[k_e]) / float(len(ga) * len(gb))
-            el_e = float(elen_u[k_e])
-            for ia in ga:
-                for ib in gb:
-                    eu_list.append(min(ia, ib))
-                    ev_list.append(max(ia, ib))
-                    el_list.append(el_e)
-                    s1_list.append(w_split)
-        for grp in groups:
-            if len(grp) > 1:
-                w_dup = float(h0) / float(len(grp) - 1)
-                for a_i in range(len(grp)):
-                    for b_i in range(a_i + 1, len(grp)):
-                        eu_list.append(min(grp[a_i], grp[b_i]))
-                        ev_list.append(max(grp[a_i], grp[b_i]))
-                        el_list.append(d_floor)
-                        s1_list.append(w_dup)
-        edges_exp = np.column_stack([np.asarray(eu_list, dtype=np.int64), np.asarray(ev_list, dtype=np.int64)])
-        elen_exp = np.asarray(el_list, dtype=np.float64)
-        star1_exp = np.asarray(s1_list, dtype=np.float64)
-        e_ord = np.lexsort((edges_exp[:, 1], edges_exp[:, 0]))
-        edges_exp, elen_exp, star1_exp = edges_exp[e_ord], elen_exp[e_ord], star1_exp[e_ord]
-        star0_exp = star0_u[inv_orig] / cnt_u[inv_orig].astype(np.float64)
-        return edges_exp, elen_exp, star0_exp, star1_exp, vol_u, surf_u, used_fb
-    edges, elen, volume, weight, measure, boundary, by_neighbours = _delaunay_3d_in_order(c_ord, h0, r_char)
-    edges = order[edges]
-    edges.sort(axis=1)
-    mass = np.empty_like(volume)
-    mass[order] = volume
-    return edges, elen, mass, weight, measure, boundary, by_neighbours
+def _tiles(x: np.ndarray, reach: float) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """
+    The sites in parts of at most _TILE that lie together: a part is halved across its longest side until it is small enough. For each of them its sites, all sites in the box around them
+    that is wider by `reach` on every side (both in ascending order), and the lowest and the highest corner of this box.
+    """
+    out, todo = [], [(np.arange(len(x)), np.arange(len(x)))]
+    while todo:
+        own, near = todo.pop()
+        low, high = x[own].min(axis=0), x[own].max(axis=0)
+        near = near[np.all((x[near] >= low - reach) & (x[near] <= high + reach), axis=1)]
+        if len(own) <= _TILE:
+            out.append((own, near, low - reach, high + reach))
+            continue
+        o = own[np.argsort(x[own, int(np.argmax(high - low))], kind="stable")]
+        todo += [(np.sort(o[len(o) // 2 :]), near), (np.sort(o[: len(o) // 2]), near)]
+    return out
 
 
-def _delaunay_3d_in_order(coords3d: np.ndarray, h0: float, r_char: float):
-    N, c_ord = coords3d.shape[0], coords3d
-    try:
-        c_unit = (c_ord - c_ord.mean(axis=0, keepdims=True)) / max(h0, 1e-300); tri = Delaunay(c_unit)
-    except Exception as exc:
-        rng_j = np.random.default_rng(0)
-        coords_j = c_ord + rng_j.normal(0.0, max(h0 * 1e-5, 1e-300), size=c_ord.shape)
-        try:
-            tri = Delaunay((coords_j - coords_j.mean(axis=0, keepdims=True)) / max(h0, 1e-300))
-        except Exception:
-            raise ValueError(f"3D spatial coordinates could not be tetrahedralized: {exc}") from exc
-
-    simplices = tri.simplices
-    pairs = [(0, 1, 2, 3), (0, 2, 1, 3), (0, 3, 1, 2), (1, 2, 0, 3), (1, 3, 0, 2), (2, 3, 0, 1)]
-    all_e = np.sort(np.vstack([simplices[:, [a, b]] for a, b, _, _ in pairs]), axis=1)
-    pack = all_e[:, 0].astype(np.int64) * N + all_e[:, 1].astype(np.int64)
-    _, uniq_i = np.unique(pack, return_index=True)
-    edges = all_e[uniq_i]
-    elen = np.linalg.norm(coords3d[edges[:, 1]] - coords3d[edges[:, 0]], axis=1)
-
-    tree = cKDTree(coords3d)
-    mid = 0.5 * (coords3d[edges[:, 0]] + coords3d[edges[:, 1]])
-    dm, _ = tree.query(mid, k=1, workers=cores())
-    d_nn1, _ = tree.query(coords3d, k=(2,), workers=cores())
-    h_loc = d_nn1.ravel()
-    void_cut_glob = max(1.5 * r_char, 2.2 * h0)
-    h_min_e = np.minimum(h_loc[edges[:, 0]], h_loc[edges[:, 1]])
-    void_cut_e = np.maximum(void_cut_glob, 2.2 * h_min_e)
-    h_short_e = np.maximum(h0, h_min_e)
-    is_gabriel = dm >= 0.48 * elen
-    keep = (elen <= void_cut_e) & (is_gabriel | (elen <= 1.5 * h_short_e))
-    edges = edges[keep]
-    elen = np.maximum(elen[keep], max(1e-3 * h0, 1e-300))
-
-    p = [coords3d[simplices[:, k]] for k in range(4)]
-    e_max_tet = np.maximum.reduce([np.linalg.norm(p[b] - p[a], axis=1) for a, b, _, _ in pairs])
-    t_hmin = np.minimum.reduce([h_loc[simplices[:, k]] for k in range(4)])
-    good_tet = e_max_tet <= np.maximum(void_cut_glob, 2.2 * t_hmin)
-    st = simplices[good_tet]
-    if len(st) == 0:
-        return (*_void_pruned_knn_nd(coords3d, h0, r_char, device="cpu"), True)
-
-    q = [coords3d[st[:, k]] for k in range(4)]
-    d1, d2, d3 = q[1] - q[0], q[2] - q[0], q[3] - q[0]
-    tet_vol = np.abs(np.einsum("ij,ij->i", d1, np.cross(d2, d3))) / 6.0
-    star0 = np.zeros(N, dtype=np.float64)
-    tv4 = tet_vol / 4.0
-    for k in range(4):
-        np.add.at(star0, st[:, k], tv4)
-    med_vol = float(np.median(star0[star0 > 0])) if np.any(star0 > 0) else (h0 ** 3)
-    star0 = np.clip(np.where(star0 > 0.05 * med_vol, star0, med_vol), 0.05 * med_vol, 4.0 * med_vol)
-
-    u_acc, v_acc, w_acc = [], [], []
-    for a, b, c, d in pairs:
-        e_opp = q[d] - q[c]
-        len_opp = np.linalg.norm(e_opp, axis=1)
-        n1 = np.cross(q[a] - q[c], e_opp)
-        n2 = np.cross(q[b] - q[c], e_opp)
-        n1n2 = np.sum(n1 * n2, axis=1)
-        n1xn2 = np.linalg.norm(np.cross(n1, n2), axis=1)
-        cot_dih = np.clip(n1n2 / np.maximum(n1xn2, max(1e-12 * (h0 ** 4), 1e-300)), 0.0, 20.0)
-        w_tet = (len_opp * cot_dih) / 6.0
-        eu = np.minimum(st[:, a], st[:, b])
-        ev = np.maximum(st[:, a], st[:, b])
-        u_acc.append(eu)
-        v_acc.append(ev)
-        w_acc.append(w_tet)
-    W_fem = sp.csr_matrix(
-        (np.concatenate(w_acc), (np.concatenate(u_acc), np.concatenate(v_acc))),
-        shape=(N, N),
-    )
-    star1_raw = np.asarray(W_fem[edges[:, 0], edges[:, 1]]).ravel()
-    star1 = np.maximum(star1_raw, 0.05 * h0)
-
-    vol = float(np.sum(star0))
-    dirichlet_lin = float(np.sum(star1 * (elen ** 2))) / 3.0
-    if dirichlet_lin > 0.0:
-        star1 = star1 * (vol / dirichlet_lin)
-
-    faces = np.vstack([st[:, [0, 1, 2]], st[:, [0, 1, 3]], st[:, [0, 2, 3]], st[:, [1, 2, 3]]])
-    faces_s = np.sort(faces, axis=1)
-    uniq_f, cnt_f = np.unique(faces_s, axis=0, return_counts=True)
-    bnd_f = uniq_f[cnt_f == 1]
-    if len(bnd_f) > 0:
-        fp0, fp1, fp2 = coords3d[bnd_f[:, 0]], coords3d[bnd_f[:, 1]], coords3d[bnd_f[:, 2]]
-        surf = float(np.sum(0.5 * np.linalg.norm(np.cross(fp1 - fp0, fp2 - fp0), axis=1)))
+def _flat_or_ball(q: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Of simplices with the corners q: d! times the volume, and centre (from the first corner) and radius of the ball through all corners."""
+    D = np.stack([p - q[0] for p in q[1:]], axis=1)
+    square = np.einsum("nij,nij->ni", D, D)
+    if D.shape[2] == 3:
+        turned = np.stack([np.cross(D[:, 1], D[:, 2]), np.cross(D[:, 2], D[:, 0]), np.cross(D[:, 0], D[:, 1])], axis=1)
     else:
-        surf = 6.0 * (vol ** (2.0 / 3.0))
-    return edges, elen, star0, star1, vol, surf, False
+        turned = np.stack([np.column_stack([D[:, 1, 1], -D[:, 1, 0]]), np.column_stack([-D[:, 0, 1], D[:, 0, 0]])], axis=1)
+    size = np.einsum("ni,ni->n", D[:, 0], turned[:, 0])
+    centre = 0.5 * np.einsum("ni,nij->nj", square, turned) / np.where(size == 0.0, 1.0, size)[:, None]
+    return np.abs(size), centre, np.sqrt(np.einsum("ni,ni->n", centre, centre))
+
+
+def _stiffness_of_edge(q: list[np.ndarray], a: int, b: int, h0: float) -> np.ndarray:
+    """What simplices with the corners q give to the edge between the corners a and b: half the cotangent of the angle that faces it, in 3D times a third of the edge that it is at."""
+    c, *rest = [k for k in range(len(q)) if k not in (a, b)]
+    if not rest:
+        n1, n2 = q[a] - q[c], q[b] - q[c]
+        return 0.5 * np.clip(np.sum(n1 * n2, axis=1) / np.maximum(np.abs(n1[:, 0] * n2[:, 1] - n1[:, 1] * n2[:, 0]), max(1e-12 * h0**2, 1e-300)), 0.0, 20.0)
+    along = q[rest[0]] - q[c]
+    n1, n2 = np.cross(q[a] - q[c], along), np.cross(q[b] - q[c], along)
+    return np.linalg.norm(along, axis=1) * np.clip(np.sum(n1 * n2, axis=1) / np.maximum(np.linalg.norm(np.cross(n1, n2), axis=1), max(1e-12 * h0**4, 1e-300)), 0.0, 20.0) / 6.0
+
+
+def _delaunay_in_tiles(x: np.ndarray, h0: float, r_char: float):
+    """
+    Gabriel-pruned Delaunay complex of distinct sites x (2D or 3D, in canonical order) of any number, in time and memory that grow with it.
+
+    Tissue is what the simplices cover whose edges are all short, no longer than `cut` at their corners; empty space is what is left. Every one of them that has a corner in a tile is found
+    from the sites of the tile and those around it that are within reach: the ball through its corners is empty of all sites, so it is empty of these. The other way round, a simplex found
+    there is one of the whole tissue if no other site lies in its ball. The ball is inside the box of the tile, or the tree of all sites is asked. So the complex does not depend on how the
+    sites are divided, and as every sum runs over simplices sorted by their corners, not a bit of it does. Where sites lie on a common sphere, as on a grid, shifts by a
+    hundred-thousandth of the spacing say which simplices there are, the same in every tile; those that are flat (their height is less than places are rounded to) have neither volume nor stiffness.
+
+    An edge is kept if it is no longer than `cut` and either belongs to the tissue and is short or has no site in the ball around its middle, or joins two sites across empty space with no
+    other site in that ball. Returns the edges with their lengths, stiffness and whether a simplex has given it, the volume of the cells, and what every cell has of the surface.
+    """
+    N, d = x.shape
+    tree, wide = cKDTree(x), max(1.5 * r_char, 2.2 * h0)
+    h = _nearest_site(tree, lambda b: x[b], N, 2)
+    cut, corners = np.maximum(wide, 2.2 * h), range(d + 1)
+    y = x + np.random.default_rng(0).uniform(-8.0, 8.0, (N, d)) * h0 * _GRAIN
+    tree = cKDTree(y)
+    sides = [(a, b) for a in corners for b in corners if a < b]
+
+    def triangulated(y: np.ndarray) -> np.ndarray:
+        try:
+            return Delaunay(y).simplices
+        except Exception:                                                                  # all on a line, or nearly
+            try:
+                return Delaunay(y + np.random.default_rng(0).normal(0.0, 1e-5, y.shape)).simplices
+            except Exception as exc:
+                raise ValueError(f"{d}D spatial coordinates could not be {'tetrahedralized' if d == 3 else 'triangulated'}: {exc}") from exc
+
+    def of_tile(tile: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]):
+        own, near, low, high = tile
+        if len(near) < N and len(lonely := own[cut[own] > wide]):
+            near = np.unique(np.concatenate([near, *(np.asarray(q, dtype=np.int64) for q in tree.query_ball_point(x[lonely], cut[lonely]))]))
+        p, n = x[near], len(near)
+        mine = np.zeros(n, dtype=bool)
+        mine[np.searchsorted(near, own)] = True
+        S = np.sort(triangulated((y[near] - 0.5 * (low + high)) / h0), axis=1).astype(np.int64)
+        S = S[mine[S].any(axis=1)]
+        pairs = np.unique(np.concatenate([(S[:, a] * n + S[:, b])[mine[S[:, a]]] for a, b in sides]))
+        S = S[np.max([np.linalg.norm(p[S[:, b]] - p[S[:, a]], axis=1) for a, b in sides], axis=0) <= cut[near[S]].min(axis=1)]
+        S = S[np.lexsort(S.T[::-1])]
+        size = _flat_or_ball([p[S[:, k]] for k in corners])[0]
+        solid = size > _GRAIN * h0**d
+        if n < N:
+            _, centre, radius = _flat_or_ball([y[c] for c in near[S].T])
+            centre += y[near[S[:, 0]]]
+            doubt = np.flatnonzero(solid & np.any((centre - radius[:, None] < low + 8.0 * _GRAIN * h0) | (centre + radius[:, None] > high - 8.0 * _GRAIN * h0), axis=1))
+            there = np.ones(len(S), dtype=bool)
+            there[doubt] = tree.query(centre[doubt], k=1)[0] >= radius[doubt] * (1.0 - 1e-9) if len(doubt) else True
+            S, size, solid = S[there], size[there], solid[there]
+
+        skin = np.zeros(n)                                                                  # sides that belong to one simplex only
+        faces = [np.delete(S, k, axis=1) for k in corners]
+        faces = np.concatenate([f[mine[f[:, 0]]] for f in faces])
+        key = faces @ np.array([n**k for k in range(d)][::-1], dtype=np.int64)
+        _, at, times = np.unique(key, return_index=True, return_counts=True)
+        q = [p[c] for c in faces[at[times == 1]].T]
+        area = np.linalg.norm(q[1] - q[0], axis=1) if d == 2 else 0.5 * np.linalg.norm(np.cross(q[1] - q[0], q[2] - q[0]), axis=1)
+        skin += np.bincount(faces[at[times == 1], 0], area, n)
+
+        S, size = S[solid], size[solid] / (2.0 * (d + 1) if d == 2 else 6.0 * (d + 1))
+        q, volume, stiff, inside = [p[S[:, k]] for k in corners], np.zeros(n), np.zeros(len(pairs)), np.zeros(len(pairs), dtype=bool)
+        for k in corners:
+            volume += np.bincount(S[:, k], size, n)
+        for a, b in sides:
+            here = mine[S[:, a]]
+            at = np.searchsorted(pairs, S[here, a] * n + S[here, b])
+            stiff += np.bincount(at, _stiffness_of_edge([c[here] for c in q], a, b, h0), len(pairs))
+            inside[at] = True
+
+        i, j = np.divmod(pairs, n)
+        length = np.linalg.norm(p[j] - p[i], axis=1)
+        keep = length <= np.minimum(cut[near[i]], cut[near[j]])
+        ask = np.flatnonzero(keep & ~(inside & (length <= 1.5 * np.maximum(h0, np.minimum(h[near[i]], h[near[j]])))))
+        if len(ask):
+            keep[ask] = tree.query(0.5 * (p[i[ask]] + p[j[ask]]), k=1)[0] >= np.where(inside[ask], 0.48, 0.5 - 16.0 * _GRAIN) * length[ask]
+        i, j = i[keep], j[keep]
+        return near[i], near[j], length[keep], stiff[keep], inside[keep], own, volume[mine], skin[mine]
+
+    parts = share_out(of_tile, _tiles(x, 2.0 * wide))
+    i, j, length, stiff, inside = (np.concatenate([q[k] for q in parts]) for k in range(5))
+    volume, skin = np.empty(N), np.empty(N)
+    for q in parts:
+        volume[q[5]], skin[q[5]] = q[6], q[7]
+    o = np.lexsort((j, i))
+    return np.column_stack([i[o], j[o]]), length[o], stiff[o], inside[o], volume, skin
+
+
+def _tissue_complex(coords: np.ndarray, h0: float, r_char: float):
+    """
+    The complex of _delaunay_in_tiles() for cells in any order, some of which may share a place, with volumes and weights as the smoothing takes them: no cell has less than 1/20 or more
+    than 4 times the volume of the median cell, no edge less than 1/20 of its spacing as weight; in 3D the weights are scaled so that a straight slope has the energy that it has in space.
+    Last value: whether there is no tissue, only scattered cells, and neighbours have taken its place.
+    """
+    n, d = coords.shape
+    order = canonical_cell_order(coords)
+    site, of, many = np.unique(coords[order], axis=0, return_inverse=True, return_counts=True)
+    where = np.empty(n, dtype=np.int64)
+    where[order] = of.ravel()
+    if len(site) < d + 2:                                                                  # too few places for simplices: every cell counts as a site of its own
+        site, where, many = coords[order], np.argsort(order), np.ones(n, dtype=np.int64)
+    edges, elen, stiff, inside, volume, skin = _delaunay_in_tiles(site, h0, r_char)
+    if not inside.any():
+        return (*_void_pruned_knn_nd(coords, h0, r_char), True)
+    elen = np.maximum(elen, max(1e-3 * h0, 1e-300))
+    usual = float(np.median(volume[volume > 0.0]))
+    volume = np.clip(np.where(volume > 0.05 * usual, volume, usual), 0.05 * usual, 4.0 * usual)
+    weight, measure = np.maximum(stiff, 0.05 * h0 ** (d - 2)), float(np.sum(volume))
+    if d == 3:
+        slope = float(np.sum(weight * elen**2)) / 3.0
+        weight = weight * (measure / slope) if slope > 0.0 else weight
+    if len(site) < n:
+        edges, elen, weight = _over_copies(where, len(site), edges, elen, weight, max(1e-3 * h0, 1e-300), h0 ** (d - 2))
+    else:
+        edges = np.sort(np.argsort(where)[edges], axis=1)
+    o = np.lexsort((edges[:, 1], edges[:, 0]))
+    return edges[o], elen[o], volume[where] / many[where], weight[o], measure, float(np.sum(skin)), False
 
 
 def _finalize_large_n_fv_weights(N: int, edges: np.ndarray, elen: np.ndarray, h0: float, ndim: int = 2):
@@ -523,14 +579,17 @@ def _knn_in_order(coords: np.ndarray, h0: float, r_char: float, device: str):
             return edges, elen, star0, star1, area, perim
 
     tree = cKDTree(coords)
-    dists, idxs = tree.query(coords, k=min(k_nbr + 1, N), workers=cores())
-    src = np.repeat(np.arange(N, dtype=np.int64), dists.shape[1] - 1)
-    dst = idxs[:, 1:].ravel().astype(np.int64)
-    d = dists[:, 1:].ravel().astype(np.float64)
-    keep = (d <= void_cut) & (src != dst)
-    u = np.minimum(src[keep], dst[keep])
-    v = np.maximum(src[keep], dst[keep])
-    d = np.maximum(d[keep], d_floor)
+    u_parts, v_parts, d_parts = [], [], []
+    for b in blocks_of(N, _QUERIES):
+        dists, idxs = tree.query(coords[b], k=min(k_nbr + 1, N), workers=cores())
+        src = np.repeat(np.arange(b.start, b.stop, dtype=np.int64), dists.shape[1] - 1)
+        dst, d = idxs[:, 1:].ravel().astype(np.int64), dists[:, 1:].ravel()
+        keep = (d <= void_cut) & (src != dst)
+        u_parts.append(np.minimum(src[keep], dst[keep]))
+        v_parts.append(np.maximum(src[keep], dst[keep]))
+        d_parts.append(np.maximum(d[keep], d_floor))
+    u, v, d = np.concatenate(u_parts), np.concatenate(v_parts), np.concatenate(d_parts)
+    del u_parts, v_parts, d_parts
     pack = u * N + v
     _, uniq_idx = np.unique(pack, return_index=True)
     edges = np.column_stack([u[uniq_idx], v[uniq_idx]])
@@ -562,16 +621,12 @@ def _build_single_sample_geometry(raw_c: np.ndarray, device: str, operator: str,
             )
             return edges, elen, star0, star1, vol, surf, h0, L_omega, lams, "serial_section_dec_3d"
 
-    use_delaunay = (
-        (operator == "delaunay")
-        or (operator == "auto" and ((ndim == 2 and N <= 2_000_000) or (ndim == 3 and N <= 60_000)))
-    )
-    if use_delaunay and ndim == 2:
+    if operator != "knn_fv" and ndim == 2 and N <= 2_000_000:
         edges, elen, star0, star1, measure, boundary = _exact_delaunay_2d(raw_c, h0, r_char)
         op_mode = "delaunay_dec_2d"
-    elif use_delaunay and ndim == 3:
-        edges, elen, star0, star1, measure, boundary, used_fb = _exact_delaunay_3d(raw_c, h0, r_char)
-        op_mode = "scale_matched_knn_fv_3d" if used_fb else "delaunay_dec_3d"
+    elif operator != "knn_fv":
+        edges, elen, star0, star1, measure, boundary, scattered = _tissue_complex(raw_c, h0, r_char)
+        op_mode = f"scale_matched_knn_fv_{ndim}d" if scattered else f"delaunay_dec_{ndim}d"
     else:
         edges, elen, star0, star1, measure, boundary = _void_pruned_knn_nd(raw_c, h0, r_char, device=device)
         op_mode = f"scale_matched_knn_fv_{ndim}d"
@@ -681,7 +736,8 @@ def _own_frame(x: np.ndarray, section: np.ndarray) -> tuple[np.ndarray, float]:
         here = np.flatnonzero(section == s)
         here = here[canonical_cell_order(x[here])]                                          # sums run over the cells as they are sorted: whatever order they come in, not a bit changes
         c = x[here] - x[here].mean(axis=0)
-        d = 2 if x.shape[1] == 3 and _detect_serial_sections_3d(x[here], _site_scales(x[here])[0]) is not None else x.shape[1]
+        stack = _along_stack(c) if x.shape[1] == 3 else None
+        c, d = (c, x.shape[1]) if stack is None else (stack, 2)
         size, V = np.linalg.eigh(c[:, :d].T @ c[:, :d])
         if np.all(np.diff(size) > 1e-7 * max(float(size[-1]), 1e-300)):
             c[:, :d] = c[:, :d] @ (V * np.sign(V[np.abs(V).argmax(axis=0), np.arange(d)]))[:, ::-1]
@@ -832,20 +888,56 @@ class SpatialComplex:
         self.area = measure * unit**d
         self.perim = boundary * unit ** (d - 1)
 
-        self.K = self.build_stiffness(self.star1)
-        u, v = self.edges[:, 0], self.edges[:, 1]
-        rows = np.concatenate([u, v])
-        cols = np.concatenate([v, u])
-        vals = np.concatenate([self.star1, self.star1])
-        W = sp.csr_matrix((vals, (rows, cols)), shape=(self.N, self.N))
-        rs = self.K.diagonal()
+        self._K_cache: sp.csr_matrix | None = None
+        self._smoother_cache: Smoother | None = None
+        self._smoother_order: np.ndarray | None = None
+        rs = self._stiffness_diagonal(self.star1)
         rs_pos = rs[rs > 0.0]; rs_floor = max(float(np.median(rs_pos)) * 1e-12, 1e-300) if len(rs_pos) else 1e-300
         inv_rs = np.where(rs > rs_floor, 1.0 / np.maximum(rs, rs_floor), 0.0)
-        self.G0 = (sp.diags(inv_rs) @ W).tocsr()
+        u, v = self.edges[:, 0], self.edges[:, 1]
+        idx_dt = np.int32 if (self.N < 2**31 and 2 * len(u) < 2**31) else np.int64
+        rows_g = np.concatenate([u.astype(idx_dt, copy=False), v.astype(idx_dt, copy=False)])
+        cols_g = np.concatenate([v.astype(idx_dt, copy=False), u.astype(idx_dt, copy=False)])
+        vals_g = np.concatenate([self.star1 * inv_rs[u], self.star1 * inv_rs[v]])
+        self.G0 = sp.csr_matrix((vals_g, (rows_g, cols_g)), shape=(self.N, self.N))
+        del rows_g, cols_g, vals_g
 
         self._direct_small = self.N <= (10_000 if self.ndim == 2 else 3_000)
-        self.weight = star0                                                                 # the mass of the cells in units of the own frame, in which fields are smoothed
-        self.smoother = self._smoother(canonical_cell_order(self.place, self.sample_codes))
+        self.weight = star0
+
+    def _stiffness_diagonal(self, w_e: np.ndarray) -> np.ndarray:
+        if len(w_e) == 0:
+            return np.zeros(self.N, dtype=np.float64)
+        u, v = self.edges[:, 0], self.edges[:, 1]
+        degree = np.bincount(self.edges.ravel(), weights=np.repeat(w_e, 2), minlength=self.N)
+        keep = (w_e > 0.0) & ((degree[u] + w_e) > degree[u]) & ((degree[v] + w_e) > degree[v])
+        if not np.all(keep):
+            u, v, w_e = u[keep], v[keep], w_e[keep]
+            degree = np.bincount(np.concatenate([u, v]), weights=np.concatenate([w_e, w_e]), minlength=self.N)
+        return degree
+
+    @property
+    def K(self) -> sp.csr_matrix:
+        if self._K_cache is None:
+            K_mat = self.build_stiffness(self.star1)
+            K_mat.sort_indices()
+            self._K_cache = K_mat
+        return self._K_cache
+
+    @K.setter
+    def K(self, val: sp.csr_matrix | None) -> None:
+        self._K_cache = val
+
+    @property
+    def smoother(self) -> Smoother:
+        if self._smoother_cache is None:
+            ord_s = canonical_cell_order(self.place, self.sample_codes) if self._smoother_order is None else self._smoother_order
+            self._smoother_cache = self._smoother(ord_s)
+        return self._smoother_cache
+
+    @smoother.setter
+    def smoother(self, val: Smoother | None) -> None:
+        self._smoother_cache = val
 
     def _smoother(self, order: np.ndarray) -> Smoother:
         K = self.K if self.ndim == 2 else self.K / self.unit ** (self.ndim - 2)
@@ -854,6 +946,9 @@ class SpatialComplex:
     def taken_in(self, order: np.ndarray) -> "SpatialComplex":
         """The same tissue with its cells in another order."""
         new, rank = copy.copy(self), np.empty(self.N, dtype=np.int64)
+        new._K_cache = None
+        new._smoother_cache = None
+        new._smoother_order = np.arange(self.N)
         rank[order] = np.arange(self.N)
         for name in ("coords", "place", "sample_codes", "star0", "M_diag", "weight"):
             setattr(new, name, getattr(self, name)[order])
@@ -861,20 +956,18 @@ class SpatialComplex:
         ends = np.sort(rank[self.edges], axis=1)
         o = np.lexsort((ends[:, 1], ends[:, 0]))
         new.edges, new.elen, new.star1 = ends[o], self.elen[o], self.star1[o]
-        new.K = new.build_stiffness(new.star1)
-        u, v = new.edges[:, 0], new.edges[:, 1]
-        W = sp.csr_matrix(
-            (np.concatenate([new.star1, new.star1]), (np.concatenate([u, v]), np.concatenate([v, u]))),
-            shape=(self.N, self.N),
-        )
-        rs = new.K.diagonal()
+        rs = new._stiffness_diagonal(new.star1)
         rs_pos = rs[rs > 0.0]
         rs_floor = max(float(np.median(rs_pos)) * 1e-12, 1e-300) if len(rs_pos) else 1e-300
         inv_rs = np.where(rs > rs_floor, 1.0 / np.maximum(rs, rs_floor), 0.0)
-        new.G0 = (sp.diags(inv_rs) @ W).tocsr()
-        new.K.sort_indices()
+        u, v = new.edges[:, 0], new.edges[:, 1]
+        idx_dt = np.int32 if (self.N < 2**31 and 2 * len(u) < 2**31) else np.int64
+        rows_g = np.concatenate([u.astype(idx_dt, copy=False), v.astype(idx_dt, copy=False)])
+        cols_g = np.concatenate([v.astype(idx_dt, copy=False), u.astype(idx_dt, copy=False)])
+        vals_g = np.concatenate([new.star1 * inv_rs[u], new.star1 * inv_rs[v]])
+        new.G0 = sp.csr_matrix((vals_g, (rows_g, cols_g)), shape=(self.N, self.N))
         new.G0.sort_indices()
-        new.smoother = new._smoother(np.arange(self.N))
+        del rows_g, cols_g, vals_g
         return new
 
     def build_stiffness(self, w_e: np.ndarray) -> sp.csr_matrix:

@@ -476,7 +476,7 @@ class PbxReader:
         a = ad.AnnData(
             X=X,
             obs=pd.DataFrame(obs, index=pd.Index(self.barcodes(), name="barcode")),
-            var=pd.DataFrame({"gene_name": self.gene_names()}, index=pd.Index(self.gene_ids(), name="gene_id")),
+            var=pd.DataFrame({"gene_name": self.gene_names()}, index=pd.Index(_disambiguate_gene_names(self.gene_ids(), self.gene_names()), name="gene_id")),
             obsm=obsm,
         )
         if "gene/svg" in self.blocks:
@@ -495,6 +495,28 @@ def read_pbx(source: str | os.PathLike[str], *, as_anndata: bool = False, load_c
     """Open a `.pbx` file or URL and return an `AnnData` (if `as_anndata=True`) or plain dict."""
     with PbxReader(source) as r:
         return r.to_anndata(load_counts=load_counts) if as_anndata else r.to_dict(load_counts=load_counts)
+
+
+def _disambiguate_gene_names(names: list[Any], ids: list[Any] | None = None) -> list[str]:
+    """Symbols that several genes share, or that are empty, as NAME_GENEID (GENEID where there is no name); every symbol that is unique stays as it is."""
+    names = ["" if x is None else str(x).strip() for x in names]
+    ids = ["" if x is None else str(x).strip() for x in ids] if ids is not None and len(ids) == len(names) else [""] * len(names)
+    times: dict[str, int] = {}
+    for name in names:
+        times[name] = times.get(name, 0) + 1
+    taken, out = {name for name, n in times.items() if n == 1 and name}, []
+    for i, (name, gene) in enumerate(zip(names, ids)):
+        if name in taken and times[name] == 1:
+            out.append(name)
+            continue
+        base = "_".join(dict.fromkeys(q for q in (name, gene) if q)) or f"gene_{i}"
+        new, n = base, 0
+        while new in taken:
+            n += 1
+            new = f"{base}_{n}"
+        taken.add(new)
+        out.append(new)
+    return out
 
 
 def _open_pbx_fast(source: str | os.PathLike[str] | PbxReader) -> tuple[Any, bool]:
@@ -554,7 +576,10 @@ def load_pbx(
             sl = np.asarray(reader.cell_column("slice"))
             if len(sl) == X.shape[0]:
                 sample_ids = sl
-        gnames = np.asarray(reader.gene_names() if hasattr(reader, "gene_names") else [f"gene_{i}" for i in range(X.shape[1])])
+        if hasattr(reader, "gene_names"):
+            gnames = np.asarray(_disambiguate_gene_names(list(reader.gene_names()), list(reader.gene_ids()) if hasattr(reader, "gene_ids") else None))
+        else:
+            gnames = np.array([f"gene_{i}" for i in range(X.shape[1])])
         return X, coords, sample_ids, gnames
     finally:
         if owns and hasattr(reader, "close"):

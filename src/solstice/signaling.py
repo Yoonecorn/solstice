@@ -29,7 +29,7 @@ from __future__ import annotations
 import os
 from copy import copy
 from dataclasses import dataclass
-from functools import reduce
+from functools import lru_cache, reduce
 from itertools import pairwise, product
 from math import gcd
 
@@ -43,7 +43,7 @@ from scipy.stats import binom, chi2, norm
 from scipy.stats import t as student
 
 import re
-from .canonical import bh_fdr, canonical_cell_order, in_one_order
+from .canonical import bh_fdr, canonical_cell_order, in_one_order, maybe_recover_counts
 from .domains import _block_krylov_svd
 from ._lr_resources import get_lr_resource
 from ._pbx import is_pbx_source, load_pbx
@@ -66,7 +66,10 @@ SHADES = 16                                                                     
 
 @dataclass
 class CCCResult:
-    """table: one row for every pair. responses: top responding genes. by_cell_type: directed sender x receiver breakdown."""
+    """
+    table: one row for every pair, with the evidence that cells respond to the ligand around them through the receptor that they bear. responses: top responding genes. by_cell_type: for every
+    pair, sender type and receiver type, whether ligand and receptor are enriched where cells of the two types touch, beyond what depth makes of it; this says nothing about a response.
+    """
     table: pd.DataFrame
     responses: pd.DataFrame | None = None
     by_cell_type: pd.DataFrame | None = None
@@ -1156,6 +1159,20 @@ def _peak(fit: np.ndarray, lengths: np.ndarray) -> float:
     return float(np.exp((x[q - 1] + x[q]) / 2.0 + rise / max(rise - fall, 1e-300) * (x[q + 1] - x[q - 1]) / 2.0))
 
 
+def _capture_classes(dec: SpatialComplex, v: np.ndarray, rest: np.ndarray) -> tuple[np.ndarray, int]:
+    """
+    Cells in classes (number of every cell, number of classes) in which v has the same expectation, as far as that follows from how much of a cell was captured: from what was measured of
+    its other genes (columns of rest) and of those of the cells around it, which share the place and tell its capture with less noise. As many classes as there are cells in each.
+    """
+    near = dec.G0 @ rest
+    F = np.column_stack([np.ones(dec.N), rest, near, dec.G0 @ near])
+    F = F / np.maximum(np.sqrt(np.mean(F**2, axis=0)), 1e-300)
+    told = F @ np.linalg.lstsq(F, v, rcond=1e-9)[0]
+    told = np.round(told / max(float(np.abs(told).max()), 1e-300), 9)                       # what differs by rounding only is the same
+    edges = np.unique(np.sort(told)[:: max(1, int(np.sqrt(dec.N)))])
+    return np.searchsorted(edges, told, side="right") - 1, len(edges)
+
+
 def _by_cell_type_table(
     dec: SpatialComplex,
     X_pos: sp.csc_matrix,
@@ -1163,120 +1180,67 @@ def _by_cell_type_table(
     pairs: list,
     groups: np.ndarray,
 ) -> pd.DataFrame:
-    """Directed sender x receiver contact interaction breakdown conditioned on the fixed spatial contact graph G0."""
+    """
+    Which cell types bear a ligand and its receptor where they touch: for every sender and receiver type the mean product of the two over their contacts (score), and the chance (one-sided) of
+    a sum so large if cells that were captured equally well traded what they express of the ligand among each other, and of the receptor, wherever they are and of whatever type. So neither a slope in depth
+    across the tissue nor deep cells side by side are evidence; that a type expresses the gene more than equally deep cells of other types is.
+
+    This is local enrichment at contacts and no more. Whether receptor-bearing cells respond to the ligand is what CCCResult.table says.
+    """
     ct_cols = ["source", "target", "pair", "ligand", "receptor", "score", "p_val", "q_val"]
-    g_arr = np.asarray(groups, dtype=str)
-    uniq = np.unique(g_arr)
-    if len(uniq) < 2 or not pairs or dec.G0.nnz == 0 or dec.N < 3:
+    uniq, code = np.unique(np.asarray(groups, dtype=str), return_inverse=True)
+    G = dec.G0.tocsr().copy()
+    G.setdiag(0.0)
+    G.eliminate_zeros()
+    N, K = dec.N, len(uniq)
+    if K < 2 or not pairs or N < 3 or G.nnz == 0:
         return pd.DataFrame(columns=ct_cols)
-    N = dec.N
-    G0 = dec.G0.tocsr().copy()
-    G0.setdiag(0.0)
-    G0.eliminate_zeros()
-    if G0.nnz == 0:
-        return pd.DataFrame(columns=ct_cols)
-    G0_T = G0.T.tocsr()
-    G0_sq = G0.multiply(G0).tocsr()
-    G0_sym = G0.multiply(G0_T).tocsr()
-    K = len(uniq)
-    grp_idx = [np.flatnonzero(g_arr == u) for u in uniq]
-    masks = [(g_arr == u).astype(np.float64) for u in uniq]
+    code = code.ravel()
+    back, squares, mutual = G.T.tocsr(), G.multiply(G).tocsr(), G.multiply(G.T).tocsr()
+    kind = sp.csr_matrix((np.ones(N), (np.arange(N), code)), shape=(N, K))
+    of = lambda W, v: np.asarray((W @ kind.multiply(v[:, None]).tocsr()).todense())  # noqa: E731     at every cell what the cells of each type around it have of v
+    weight = kind.T @ of(G, np.ones(N))                                                     # receivers x senders
+    counts = sp.csc_matrix(maybe_recover_counts(sp.csr_matrix(X_pos))[0]).maximum(0.0)      # values on one common depth still tell the depth that they were measured at
+    captured = lambda A: np.column_stack([np.asarray(A.sum(axis=1)).ravel(), np.asarray((A > 0).sum(axis=1)).ravel()]).astype(np.float64)  # noqa: E731     how much, and how many genes
+    whole = captured(counts)
 
-    # Precompute fixed spatial-contact geometry invariants for every (ua -> ub) interface once in O(K * nnz(G0)).
-    # For A_ab = diag(I_ub) @ G0 @ diag(I_ua): w_in = A_ab @ 1, w_out = A_ab^T @ 1, W_tot = 1^T A_ab 1.
-    w_in_all = [np.asarray(G0 @ m).ravel() for m in masks]
-    w_out_all = [np.asarray(G0_T @ m).ravel() for m in masks]
-    frob_all = [np.asarray(G0_sq @ m).ravel() for m in masks]
-    sym_all = [np.asarray(G0_sym @ m).ravel() for m in masks]
-    geom: dict[tuple[int, int], tuple[float, float, float, float, float, float]] = {}
-    for ia in range(K):
-        idx_a = grp_idx[ia]
-        wi_a = w_in_all[ia]
-        fr_a = frob_all[ia]
-        for ib in range(K):
-            idx_b = grp_idx[ib]
-            w_in = wi_a[idx_b]
-            W_tot = float(np.sum(w_in))
-            if W_tot <= 1e-300:
-                geom[(ia, ib)] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-                continue
-            w_out = w_out_all[ib][idx_a]
-            s2_in = float(np.dot(w_in, w_in))
-            s2_out = float(np.dot(w_out, w_out))
-            frob2 = float(np.sum(fr_a[idx_b]))
-            if ia == ib:
-                s2_sum = float(np.sum((w_in + w_out) ** 2))
-                tr_a2 = float(np.sum(sym_all[ia][idx_a]))
-            else:
-                s2_sum = s2_in + s2_out
-                tr_a2 = 0.0
-            geom[(ia, ib)] = (W_tot, s2_in, s2_out, frob2, s2_sum, tr_a2)
+    @lru_cache(maxsize=8)
+    def entity(genes: tuple[int, ...]) -> tuple[np.ndarray, ...]:
+        """A gene, or the geometric mean of the parts of a complex; its mean and variance among cells captured equally well, and these classes of cells."""
+        own = [int(place[g]) for g in genes]
+        parts = np.maximum(X_pos[:, own].toarray().astype(np.float64), 0.0)
+        v = parts[:, 0] if len(genes) == 1 else np.prod(parts, axis=1) ** (1.0 / len(genes))
+        c, n = _capture_classes(dec, v, whole - captured(counts[:, sorted(set(own))]))
+        size = np.bincount(c, minlength=n)
+        mean = np.bincount(c, v, n) / np.maximum(size, 1)
+        var = np.bincount(c, (v - mean[c]) ** 2, n) / np.maximum(size - 1.0, 1.0)
+        return v, mean[c], np.where(var > 1e-12 * mean**2, var, 0.0)[c], c, size
 
-    vec_cache: dict[tuple[int, ...], tuple[np.ndarray, float, float, bool]] = {}
+    def traded(A: np.ndarray, var: np.ndarray, c: np.ndarray, size: np.ndarray, types: np.ndarray) -> np.ndarray:
+        """Variance of the sums over the cells of each type of A (cells x columns) times a value that is traded within the classes c: types x columns."""
+        in_class = sp.csr_matrix((np.ones(N), (types * len(size) + c, np.arange(N))), shape=(K * len(size), N))
+        each = np.asarray(in_class @ (var[:, None] * A**2)).reshape(K, len(size), -1)
+        both = np.asarray(in_class @ (np.sqrt(var)[:, None] * A)).reshape(K, len(size), -1)
+        return np.sum(each - both**2 / np.maximum(size, 1)[None, :, None], axis=1)
 
-    def pos_vec(idx_tup: tuple[int, ...]) -> tuple[np.ndarray, float, float, bool]:
-        if idx_tup in vec_cache:
-            return vec_cache[idx_tup]
-        if len(idx_tup) == 1:
-            v = np.maximum(X_pos[:, int(place[idx_tup[0]])].toarray().ravel(), 0.0)
+    rows: list[list[tuple]] = [[] for _ in pairs]
+    for at in sorted(range(len(pairs)), key=lambda i: pairs[i][0]):                         # a ligand is looked up once for all its receptors
+        l_idx, r_idx, _, label, l_name, r_name = pairs[at]
+        lig, l_mean, l_var, l_class, l_size = entity(l_idx)
+        rec, r_mean, r_var, r_class, r_size = entity(r_idx)
+        around, about = of(G, l_mean), of(back, r_mean)                                     # what is expected around a receiver, and around a sender
+        found, usual = kind.T @ (rec[:, None] * of(G, lig)), kind.T @ (r_mean[:, None] * around)
+        if l_idx == r_idx:                                                                  # one gene at both ends of a contact: it is traded once
+            var = np.stack([traded(np.where(code[:, None] == b, around, 0.0) + np.where(code[:, None] == np.arange(K), about[:, [b]], 0.0), l_var, l_class, l_size, np.zeros(N, dtype=np.int64))[0] for b in range(K)])
+            var = var + kind.T @ (l_var[:, None] * of(squares, l_var)) + np.diag(np.diag(kind.T @ (l_var[:, None] * of(mutual, l_var))))
         else:
-            prod_v = np.ones(N, dtype=np.float64)
-            for g_i in idx_tup:
-                prod_v *= np.maximum(X_pos[:, int(place[g_i])].toarray().ravel(), 0.0)
-            v = np.power(prod_v, 1.0 / len(idx_tup))
-        mu = float(np.mean(v))
-        dv = v - mu
-        s2 = float(np.dot(dv, dv)) / float(N - 1)
-        # Scale-free variation guard: constant or numerically flat genes carry zero expression signal.
-        varied = (s2 > 1e-12 * mu * mu) and (s2 > 1e-300)
-        out = (v, mu, s2, varied)
-        vec_cache[idx_tup] = out
-        return out
-
-    rows = []
-    l_diff_cache: dict[tuple[int, ...], list[np.ndarray]] = {}
-    for l_idx, r_idx, _, label, l_name, r_name in pairs:
-        lv, mu_l, s2_l, var_l = pos_vec(l_idx)
-        rv, mu_r, s2_r, var_r = pos_vec(r_idx)
-        if l_idx not in l_diff_cache:
-            l_diff_cache[l_idx] = [np.asarray(G0 @ (masks[ia] * lv)).ravel() for ia in range(K)]
-        homotypic = (l_idx == r_idx)
-        for ia, ua in enumerate(uniq):
-            ea = l_diff_cache[l_idx][ia]
-            for ib, ub in enumerate(uniq):
-                W_tot, s2_in, s2_out, frob2, s2_sum, tr_a2 = geom[(ia, ib)]
-                if W_tot <= 1e-300:
-                    rows.append((str(ua), str(ub), label, l_name, r_name, 0.0, 1.0, np.nan))
-                    continue
-                idx_b = grp_idx[ib]
-                T_obs = float(np.dot(rv[idx_b], ea[idx_b]))
-                score = T_obs / W_tot
-                if not (var_l and var_r) or score <= 0.0:
-                    pval = 1.0
-                else:
-                    # Exact permutation-null expectation and variance of T = r^T A_ab l holding (G0, g_arr) fixed:
-                    # P = I - (1/N) 11^T; tr(P A P A^T) = ||A||_F^2 - (||w_in||^2 + ||w_out||^2)/N + W_tot^2/N^2.
-                    frob_c = max(frob2 - (s2_in + s2_out) / float(N) + (W_tot * W_tot) / float(N * N), 0.0)
-                    if homotypic:
-                        e_T = mu_r * mu_r * W_tot - (s2_r / float(N)) * W_tot
-                        v_lin = (mu_r * mu_r) * s2_r * max(s2_sum - 4.0 * (W_tot * W_tot) / float(N), 0.0)
-                        tr_c = tr_a2 - 2.0 * float(np.dot(w_in_all[ia][idx_b], w_out_all[ib][idx_b])) / float(N) if ia == ib else -2.0 * 0.0
-                        v_int = (s2_r * s2_r) * max(frob_c + max(tr_c + (W_tot * W_tot) / float(N * N), 0.0), 0.0)
-                        var_T = v_lin + v_int
-                    else:
-                        e_T = mu_r * mu_l * W_tot
-                        v_r = (mu_l * mu_l) * s2_r * max(s2_in - (W_tot * W_tot) / float(N), 0.0)
-                        v_l = (mu_r * mu_r) * s2_l * max(s2_out - (W_tot * W_tot) / float(N), 0.0)
-                        v_int = s2_r * s2_l * frob_c
-                        var_T = v_r + v_l + v_int
-                    if var_T > 1e-300:
-                        pval = float(norm.sf((T_obs - e_T) / np.sqrt(var_T)))
-                    else:
-                        pval = 1.0
-                rows.append((str(ua), str(ub), label, l_name, r_name, score, pval, np.nan))
-    df = pd.DataFrame(rows, columns=ct_cols)
-    if len(df):
-        df["q_val"] = bh_fdr(df["p_val"].to_numpy(dtype=np.float64))
+            var = traded(around, r_var, r_class, r_size, code) + traded(about, l_var, l_class, l_size, code).T + kind.T @ (r_var[:, None] * of(squares, l_var))
+        some = (weight > 0.0) & (found > 0.0) & (var > 1e-18 * usual**2) & (var > 0.0)
+        p = np.where(some, norm.sf((found - usual) / np.sqrt(np.where(some, var, 1.0))), 1.0)
+        score = np.where(weight > 0.0, found / np.where(weight > 0.0, weight, 1.0), 0.0)
+        rows[at] = [(uniq[a], uniq[b], label, l_name, r_name, float(score[b, a]), float(p[b, a]), np.nan) for a in range(K) for b in range(K)]
+    df = pd.DataFrame([row for of_pair in rows for row in of_pair], columns=ct_cols)
+    df["q_val"] = bh_fdr(df["p_val"].to_numpy(dtype=np.float64))
     return df
 
 

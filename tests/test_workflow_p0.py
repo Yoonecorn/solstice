@@ -395,6 +395,11 @@ def test_v0250_r2_by_cell_type_null_calibration_k1_save_and_cross_slide_anndata(
     inj_man["domain_model"]["arrays"]["transform"] = "a0"
     with pytest.raises(ValueError, match="Disallowed"):
         solstice.SOLSTICE.load(_write_arc("inj.solstice", inj_man, good_npz))
+    for bad in ([], 123, "x"):
+        fine_man = _json.loads(_json.dumps(good_man))
+        fine_man["domain_model"]["fine"] = bad
+        with pytest.raises(ValueError, match="fine"):
+            solstice.SOLSTICE.load(_write_arc("fine.solstice", fine_man, good_npz))
     with pytest.raises(ValueError):
         solstice.SOLSTICE.load(_write_arc("miss_est.solstice", {"schema": "solstice-model/v1"}, good_npz))
     with pytest.raises(ValueError):

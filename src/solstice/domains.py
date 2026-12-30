@@ -13,6 +13,8 @@ Spatial domains: what the parts of a tissue have in common, how many there are, 
 transform() takes the same steps with everything that fit() learned, so that the tissue of the fit gets back its own domains.
 """
 from __future__ import annotations
+
+import copy
 from dataclasses import dataclass
 from functools import lru_cache
 from types import SimpleNamespace
@@ -39,7 +41,7 @@ from .sections import _section_efficiencies_with_regime
 from .geometry import SpatialComplex
 from .fine import FineStep, agreement, contrasts, depth_law, depth_scales, local_programs, next_max
 from .moments import Products
-from .resolution import domain_count
+from .resolution import FOREST, domain_count
 from .scan import hot_programs
 from . import _cpu
 from .solver import blocks_of, share_out, team, workers
@@ -560,45 +562,95 @@ def _product(A: sp.csr_matrix, B: np.ndarray) -> np.ndarray:
     return (A @ B) if len(panels) == 1 else np.concatenate(share_out(lambda b: _csr_rows(A, b) @ B, panels))
 
 
-def _nb_log1p_expectation(
-    L_vals: np.ndarray,
-    p_g: np.ndarray,
-    alpha_g: np.ndarray,
-    L_med: float,
-) -> np.ndarray:
-    """Exact analytic E[log1p(Y * L_med / L)] under Y ~ NB(mu=L*p_g, dispersion=alpha_g) (Poisson when alpha_g=0)."""
-    # Fit the recurrence and all of its intermediates in the cache of each worker.
-    panel = max(1, 2 ** 15 // max(len(L_vals), 1))
-    if len(p_g) > panel:
-        return np.hstack(share_out(lambda b: _nb_log1p_expectation(L_vals, p_g[b], alpha_g[b], L_med), blocks_of(len(p_g), panel)))
-    L_col = np.maximum(np.asarray(L_vals, dtype=np.float64), 1.0)[:, None]
-    scale_g = float(L_med) / L_col
-    mu_mat = L_col * p_g[None, :]
-    al_mat = np.broadcast_to(alpha_g[None, :], mu_mat.shape)
-    small = mu_mat < 15.0
-    tay = np.maximum(
-        0.0,
-        np.log1p(mu_mat * scale_g)
-        - 0.5 * (mu_mat * (1.0 + al_mat * mu_mat)) * (scale_g ** 2) / ((1.0 + mu_mat * scale_g) ** 2),
-    )
-    if np.any(small):
-        mu_s = np.where(small, mu_mat, 0.0)
-        al_s = np.where(small, al_mat, 0.0)
-        am = al_s * mu_s
-        p0 = np.where(al_s > 1e-6, np.exp(-np.log1p(am) / np.maximum(al_s, 1e-6)), np.exp(-mu_s))
-        term = p0
-        acc = np.zeros_like(mu_s)
-        for k in range(1, 40):
-            mult = np.where(
-                al_s > 1e-6,
-                (1.0 + (k - 1) * al_s) / float(k) * (mu_s / (1.0 + am)),
-                mu_s / float(k),
-            )
-            term = term * mult
-            acc += term * np.log1p(float(k) * scale_g)
-        return np.where(small, acc, tay)
-    return tay
+def _nb_log1p_expectation(L_vals: np.ndarray, p_g: np.ndarray, alpha_g: np.ndarray, L_med: float) -> np.ndarray:
+    """
+    E[log1p(s Y)], s = L_med / L, of a count Y with mean mu = L p_g and variance mu + alpha_g mu^2 (Poisson where alpha_g = 0), for every depth and gene.
 
+    log(1 + a) is the integral of exp(-t) (1 - exp(-a t)) / t over t > 0, so the expectation is that of exp(-t) (1 - g(s t)) / t, where g(u) = (1 + alpha mu (1 - exp(-u)))^(-1/alpha) is
+    the mean of exp(-u Y). In the logarithm of t this is a smooth function that is over by t = 38 (exp(-38) = 3e-17) and proportional to t where t is small. Equal steps of 1/2 sum such
+    a function to about 1e-8 of its integral, whatever the mean and the dispersion.
+    """
+    s, m, step = float(L_med) / np.maximum(np.asarray(L_vals, dtype=np.float64), 1.0)[:, None], p_g * float(L_med), 0.5
+    low = np.log(1e-5 / (float(s.max()) + 3.0 * float(m.max(initial=0.0)))) // step             # from here down 1 - g(s t) is m t, and what the steps below add is a geometric series
+    times = np.exp(step * np.arange(low, np.log(38.0) / step))
+
+    def panel(b: slice) -> np.ndarray:
+        mu, alpha = m[b] / s, np.maximum(alpha_g[b], 1e-12)
+        out = np.repeat(step * times[0] / np.expm1(step) * m[None, b], len(s), axis=0)
+        for t in times:
+            out -= step * np.exp(-t) * np.expm1(-np.log1p(alpha * mu * -np.expm1(-s * t)) / alpha)
+        return out
+
+    return np.hstack(share_out(panel, blocks_of(len(p_g), max(1, 2**15 // len(s)))))
+
+
+def _seen_only_count_view(X_cm, dec, seen: np.ndarray, log_eff: np.ndarray | None):
+    """Zero-CSR-copy view of _NullCenteredLog1pMatrix with p_g, alpha_g, and E_grid fitted strictly on `seen` cells."""
+    N, G = X_cm.shape
+    valid_seen = seen & (~X_cm.empty)
+    L = X_cm.L
+    inv_L = np.where(valid_seen, 1.0 / L, 0.0)
+    tot_L = float(np.sum(L[valid_seen])) if np.any(valid_seen) else 1.0
+    step = max(1, min(8192, 2_000_000 // max(G, 1)))
+
+    # Stream seen-only gene sums and 1-hop rate variation in bounded row blocks (zero full-matrix CSR copy!):
+    g_sum = np.zeros(G, dtype=np.float64)
+    eu, ev = dec.edges[:, 0], dec.edges[:, 1]
+    ve = valid_seen[eu] & valid_seen[ev]
+    has_e = bool(np.any(ve))
+    if has_e:
+        eu_v, ev_v = eu[ve], ev[ve]
+        w_e = (L[eu_v] * L[ev_v]) / np.maximum(L[eu_v] + L[ev_v], 1e-12)
+        coef_a = float(np.mean(2.0 * w_e))
+        W_seen = sp.csr_matrix(
+            (np.concatenate([w_e, w_e]), (np.concatenate([eu_v, ev_v]), np.concatenate([ev_v, eu_v]))),
+            shape=(N, N),
+        )
+        deg = np.asarray(W_seen.sum(axis=1)).ravel()
+        diag_g = np.zeros(G, dtype=np.float64)
+        cross_g = np.zeros(G, dtype=np.float64)
+    for lo in range(0, N, step):
+        hi = min(N, lo + step)
+        if not np.any(valid_seen[lo:hi]):
+            continue
+        C_blk = X_cm.counts(slice(lo, hi))
+        m_loc = valid_seen[lo:hi]
+        C_sub = C_blk[m_loc]
+        if C_sub.nnz > 0:
+            np.add.at(g_sum, C_sub.indices, C_sub.data)
+        if has_e and C_blk.nnz > 0:
+            C_blk.data *= np.repeat(inv_L[lo:hi], np.diff(C_blk.indptr))
+            np.add.at(diag_g, C_blk.indices, np.repeat(deg[lo:hi], np.diff(C_blk.indptr)) * np.square(C_blk.data))
+            Wb = W_seen[lo:hi]
+            if Wb.nnz > 0:
+                nb = np.unique(Wb.indices)
+                # Fetch neighbor rate rows cleanly from S_csr: expm1(S_csr) * (L / L_med) * inv_L == expm1(S_csr) / L_med * valid_seen!
+                S_nb = X_cm.S_csr[nb].copy()
+                if S_nb.nnz > 0:
+                    S_nb.data = np.expm1(S_nb.data) * np.repeat(np.where(valid_seen[nb], 1.0 / X_cm.L_med, 0.0), np.diff(S_nb.indptr))
+                    Wsub = sp.csr_matrix((Wb.data, np.searchsorted(nb, Wb.indices), Wb.indptr), shape=(hi - lo, len(nb)))
+                    prod = (Wsub @ S_nb).multiply(C_blk)
+                    np.add.at(cross_g, prod.indices, prod.data)
+
+    p_g_s = g_sum / max(tot_L, 1e-12)
+    if has_e:
+        obs_v = np.maximum(0.0, diag_g - cross_g) / float(len(eu_v))
+        alpha_s = np.clip(np.maximum(0.0, obs_v - p_g_s) / np.maximum(coef_a * (p_g_s ** 2), 1e-18), 0.0, 2.0)
+    else:
+        alpha_s = np.zeros(G, dtype=np.float64)
+
+    view = copy.copy(X_cm)
+    view.p_g = p_g_s
+    view.alpha_g = alpha_s
+    E_base = _nb_log1p_expectation(X_cm.L_grid, p_g_s, alpha_s, X_cm.L_med)
+    view.E_grid_common = E_base
+    if log_eff is not None:
+        pg_sec = p_g_s[None, :] * np.exp(log_eff)
+        pg_sec *= max(float(p_g_s.sum()), 1e-300) / np.maximum(pg_sec.sum(axis=1, keepdims=True), 1e-300)
+        view.E_grid = np.vstack([_nb_log1p_expectation(X_cm.L_grid, q, alpha_s, X_cm.L_med) for q in pg_sec])
+    else:
+        view.E_grid = E_base
+    return view
 
 def _local_rate_variation(
     X: sp.csr_matrix,
@@ -979,7 +1031,10 @@ def _averages(t: Neighbourhood, seen: np.ndarray | None):
     """Averages over the contacts, 8 rounds, of the cells that are seen (all), and the transpose of this."""
     one = np.ones((t.n, 1)) if seen is None else seen.astype(np.float64)[:, None]
     part = one / np.maximum(t.smooth(one, WIDE), 1e-9)
-    return lambda F: part * t.smooth(one * F, WIDE), lambda F: one * t.spread(part * F, WIDE)
+    return (
+        lambda F: part.astype(F.dtype, copy=False) * t.smooth(one.astype(F.dtype, copy=False) * F, WIDE),
+        lambda F: one.astype(F.dtype, copy=False) * t.spread(part.astype(F.dtype, copy=False) * F, WIDE),
+    )
 
 
 def _smoother_than_noise(smooth, Z: np.ndarray, s: np.ndarray) -> np.ndarray:
@@ -1215,6 +1270,11 @@ def _agreement(share: np.ndarray, ids: np.ndarray, z: np.ndarray) -> np.ndarray:
 
 
 
+def _in_double(X: np.ndarray | sp.spmatrix) -> np.ndarray | sp.csr_matrix:
+    """Values that are no counts, in double precision: fit() and transform() both start from these, so that the same cells give the same sums to the last bit."""
+    return X.tocsr().astype(np.float64, copy=False) if sp.issparse(X) else np.asarray(X, dtype=np.float64)
+
+
 class DomainModel:
     """Domains of a tissue, or of several sections together, and of new tissue."""
 
@@ -1352,7 +1412,7 @@ class DomainModel:
             s_xgx = s_xgx - np.einsum("rg,rg->g", V0, P1) + np.einsum("rg,rg->g", V0, G_01 @ V0)
             s_gx2 = np.maximum(s_gx2 - 2.0 * np.einsum("rg,rg->g", V0, P2) + np.einsum("rg,rg->g", V0, G_11 @ V0), 0.0)
             s_gxg2x = s_gxg2x - np.einsum("rg,rg->g", V0, P3) + np.einsum("rg,rg->g", V0, G_12 @ V0)
-            del S_csr, P0, P1, P2, P3
+            del S_csr, P0, P1, P2, P3, G0_csr, G0_T
             var_g = s_x2 / float(N)
             rho0 = np.where(var_g > 1e-8, s_xgx / (N * var_g + 1e-12), 0.0)
             rho2 = np.where(var_g > 1e-8, s_gxg2x / np.maximum(s_gx2, 1e-12), 0.0)
@@ -1653,9 +1713,11 @@ class DomainModel:
         use_binary_model = bool(_allow_count_model and (not use_count_model) and is_binary_count_matrix(X))
         if _allow_count_model and (not use_count_model) and (not use_binary_model):
             X, use_count_model = maybe_recover_counts(X)
+        if (not use_count_model) and (not use_binary_model):
+            X = _in_double(X)
         given, order = dec, self._cells_in_order(dec, X)
         raw_sp_counts = bool(use_count_model and sp.issparse(X))
-        dec, (X, self._genes) = dec.taken_in(order), in_one_order(X, order, dtype=np.float64 if raw_sp_counts else None)
+        dec, (X, self._genes) = dec.taken_in(order), in_one_order(X, order, dtype=np.float64 if (raw_sp_counts or not use_binary_model) else None)
         N, total, self.hot_ = dec.N, np.asarray(X.sum(axis=1), dtype=np.float64).ravel(), None
         # Sections fitted together differ in tissue and in chemistry; only the chemistry is taken out (see sections.py).
         log_eff, disjoint_bio = None, False
@@ -1688,27 +1750,17 @@ class DomainModel:
         w_even, var_even = self._w_even, self._var_even
         t = Neighbourhood(dec.G0, dec.place)
         V, A, sample_mu = self._programs(dec, X_work, mu, keep_sp, w_g, t, X_csc=X_csc, X_csr=X_csr)
-        disjoint_sec = False
+        between = np.zeros((len(V), 0))                                    # directions in which whole sections differ
         if log_eff is not None:
             # Programs are learned inside sections; their levels are compared between sections on one common origin.
             sec_cnt = np.bincount(dec.sample_codes, minlength=dec.n_samples).astype(np.float64)
             self._section_origin = (sec_cnt @ sample_mu) / N
-            if disjoint_bio and dec.n_samples > 1:
+            if disjoint_bio:
                 # Pairwise DESeq-anchored BIC selected sparse biological divergence H_bio over global chemistry H_chem:
-                # append orthonormalized between-section axes into V so Z / Z_free carry the disjoint section signal.
-                diff_mu = (sample_mu - self._section_origin[None, :]) * np.sqrt(sec_cnt / N)[:, None]
-                _, s_bet, Vt_bet = np.linalg.svd(diff_mu, full_matrices=False)
+                # programs span these axes too, so Z / Z_free carry the disjoint section signal.
+                _, s_bet, Vt_bet = np.linalg.svd((sample_mu - self._section_origin[None, :]) * np.sqrt(sec_cnt / N)[:, None], full_matrices=False)
                 if len(s_bet) > 0 and float(s_bet[0]) > 1e-12:
-                    disjoint_sec = True
-                    B_sec = Vt_bet[s_bet > 1e-6 * float(s_bet[0])].T
-                    B_orth = B_sec - V @ (V.T @ B_sec)
-                    Qb, Rb = np.linalg.qr(B_orth, mode="reduced")
-                    kb = np.abs(np.diag(Rb)) > 1e-8
-                    if np.any(kb):
-                        Qb = Qb[:, kb]
-                        V = np.hstack([V, Qb])
-                        # Zero preimages for added axes so leave-one-fold-out preserves them identically
-                        A = np.hstack([A, np.zeros((N, Qb.shape[1]), dtype=np.float64)])
+                    between = Vt_bet[s_bet > 1e-6 * float(s_bet[0])].T
             sample_mu = np.repeat(self._section_origin[None], dec.n_samples, axis=0)
         s_exp = np.sqrt(total / X_work.L_med) if use_count_model else None
         fold = self._deal(dec)
@@ -1750,17 +1802,46 @@ class DomainModel:
         (M, A_products, known), of_products = self._programs_of_products(self.products, Y, total, dec, t), lambda M: np.vstack([np.zeros((genes, M.shape[1])), M])
         no_products = lambda V: np.vstack([V, np.zeros((len(self.products), V.shape[1]))])  # noqa: E731
         times = lambda w, V: np.concatenate([w[keep_sp], np.ones(len(self.products))])[:, None] * V  # noqa: E731     gene weights on programs
-        V_free, first = [no_products(P) for P in left_out(w_g, V, A)], V.shape[1]
-        V = no_products(V)
-        if M.shape[1]:
-            M_free = [of_products(M - known @ self.products.from_cells(Y[fold == f], total[fold == f], A_products[fold == f])) for f in range(FOLDS)]
-            unit = unseen(w_g, V_free)
-            unit = np.sqrt(np.mean((unit - t.smooth(unit, WIDE)) ** 2))
-            V, V_free = np.hstack([V, unit * of_products(M)]), [np.hstack([P, unit * Q]) for P, Q in zip(V_free, M_free)]
-        # Every cell as programs see it that it had no part in: how many domains there are, and what a small structure is, is judged on these values
+
+        def on_programs(V: np.ndarray, A: np.ndarray) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, np.ndarray, int]:
+            """
+            All programs, those V of genes first: as they are, as they are without the cells of each fold, and the cells on both; and how many of them are made of genes. Every cell as
+            programs see it that it had no part in: how many domains there are, and what a small structure is, is judged on these values.
+            """
+            if between.shape[1]:
+                Q, R = np.linalg.qr(between - V @ (V.T @ between), mode="reduced")
+                Q = Q[:, np.abs(np.diag(R)) > 1e-8]
+                V, A = np.hstack([V, Q]), np.hstack([A, np.zeros((N, Q.shape[1]))])        # no cell has made them: they are the same without any fold
+            V_free, first = [no_products(P) for P in left_out(w_g, V, A)], V.shape[1]
+            V = no_products(V)
+            if M.shape[1]:
+                M_free = [of_products(M - known @ self.products.from_cells(Y[fold == f], total[fold == f], A_products[fold == f])) for f in range(FOLDS)]
+                unit = unseen(w_g, V_free)
+                unit = np.sqrt(np.mean((unit - t.smooth(unit, WIDE)) ** 2))
+                V, V_free = np.hstack([V, unit * of_products(M)]), [np.hstack([P, unit * Q]) for P, Q in zip(V_free, M_free)]
+            return V, V_free, project(w_g, V), unseen(w_g, V_free), first
+
+        more, finer = V.shape[1] == PROGRAMS, 1                            # whether all programs that were looked for were found, so that there may be more
+        V, V_free, Z, Z_free, first = on_programs(V, A)
         del A
-        Z, Z_free = project(w_g, V), unseen(w_g, V_free)
-        self._shown = self._shared(t, Z_free, s_exp, dec)                  # the programs that the embedding consists of
+
+        def wider():
+            """
+            Twice as many programs, and again, as long as each of those that were found is one that cells which had no part in it share with their contacts: then there may be more. Of the
+            new ones those are given of which this is true. Yields how many were looked for before, and what on_programs() makes of all.
+            """
+            most, there = PROGRAMS, more and self._agreed(t, Z_free[:, :PROGRAMS], s_exp, dec).all()
+            while there:
+                W, A, _ = self._programs(dec, X_work, mu, keep_sp, w_g, t, X_csc=X_csc, X_csr=X_csr, most=2 * most)
+                found = W.shape[1]
+                if found <= most:
+                    break
+                W, W_free, Q, Q_free, last = on_programs(W, A)
+                stay = np.ones(Q.shape[1], dtype=bool)
+                stay[most:found] = self._agreed(t, Q_free[:, most:found], s_exp, dec)
+                there = found == 2 * most and bool(stay.all())
+                yield most, (W[:, stay], [P[:, stay] for P in W_free], Q[:, stay], Q_free[:, stay], int(stay[:last].sum()))
+                most *= 2
 
         self.cv_pval_: float | None = None
         self.count_info_: dict | None = None
@@ -1770,7 +1851,7 @@ class DomainModel:
             self._share, self._groups = self.maps.fit(t, Z, Z_free, fold % 2 == 0, s_exp, k)
             return self._share.argmax(axis=1)
 
-        def count(cells: np.ndarray, only_flat: bool = False) -> tuple[int, dict]:
+        def count(cells: np.ndarray, Z_free: np.ndarray, finer: int, only_flat: bool = False) -> tuple[int, dict]:
             """Number of domains among some of the cells, as if the others had not been measured. only_flat: it is needed only if they are flat."""
             here, values = np.zeros(N), Z_free[cells]
             here[cells] = 1.0 if s_exp is None else s_exp[cells]
@@ -1780,17 +1861,31 @@ class DomainModel:
                 full[cells] = F
                 return (U[cells] for U in t.rounds(full, here, rounds))
 
-            return domain_count(smooth, values, values - next(smooth(values, (FINEST,))), only_flat=only_flat)
+            return domain_count(smooth, values, values - next(smooth(values, (FINEST,))), only_flat=only_flat, finer=finer)
 
         if n_domains is not None:
+            for most, programs in wider() if int(n_domains) > PROGRAMS + 1 else ():
+                if int(n_domains) > most + 1:                              # as many as r programs can tell apart
+                    V, V_free, Z, Z_free, first = programs
+                else:
+                    break
             domains = cut(int(n_domains))
         else:
             varied = float(np.sum((Z - Z.mean(axis=0)) ** 2)) > 1e-12 * max(Z.size, 1)
-            self.cv_pval_ = self._by_chance(dec, X_work, total, t, fold, X_csc=X_csc, X_csr=X_csr, disjoint_sections=disjoint_sec) if varied and dec.E > 0 else 1.0
+            self.cv_pval_ = self._by_chance(dec, X_work, total, t, fold, X_csc=X_csc, X_csr=X_csr, disjoint_sections=between.shape[1] > 0) if varied and dec.E > 0 else 1.0
             k_sel = 1
             if self.cv_pval_ < _NULL_ALPHA:
-                k_sel, self.count_info_ = count(np.arange(N))
+                k_sel, self.count_info_ = count(everyone, Z_free, finer)
+                # r programs tell r + 1 domains apart. Where there are half as many domains as programs or leaves, more of both are looked at. If the tissue on these is made of more flat
+                # domains than that, they are needed; otherwise what else varies in it only blurs the maps, and it is left out
+                for most, programs in wider() if 2 * k_sel >= min(PROGRAMS, FOREST[0][0]) else ():
+                    k, info = count(everyone, programs[3], 2 * most // PROGRAMS, only_flat=True)
+                    if info["exact"] and k > most + 1:
+                        (V, V_free, Z, Z_free, first), k_sel, self.count_info_, finer = programs, k, info, 2 * most // PROGRAMS
             domains = cut(k_sel)
+        self._shown = self._shared(t, Z_free, s_exp, dec)                  # the programs that the embedding consists of
+        if self.count_info_ is None or self.count_info_["exact"]:
+            Z_free = None                                                  # nothing is counted again
         even_all, V_fine_free = np.ones(len(mu)), []
 
         # Thin layers, small niches and sharp borders, judged on the unsmoothed cells. With a given number of domains a small structure has to be
@@ -1829,7 +1924,7 @@ class DomainModel:
             if len(self._dom_ids) < 2 or dec.E == 0:
                 self.V_fine, self._depth_law = times(w_g, V), None
                 return []
-            groups = self._groups.indices.reshape(N, -1)
+            groups = self._groups.indices.reshape(N, -1) if sp.issparse(self._groups) else self._groups
             self.fine.fit(*programs_for(z), t.votes, z, _agreement(self._share, self._dom_ids, z), groups, dec.sample_codes, add=add)
             return [q["cells"] for q in self.fine.found]
 
@@ -1838,7 +1933,7 @@ class DomainModel:
         flat = self.count_info_ is not None and self.count_info_["exact"]
         small = structures(domains, add=flat)
         if self.count_info_ is not None and small and not flat:
-            k_rest, self.count_info_["rest"] = count(np.setdiff1d(np.arange(N), np.concatenate(small)), only_flat=True)
+            k_rest, self.count_info_["rest"] = count(np.setdiff1d(everyone, np.concatenate(small)), Z_free, finer, only_flat=True)
             if self.count_info_["rest"]["exact"]:
                 domains = cut(k_rest)
                 structures(domains, add=True)
@@ -1912,7 +2007,7 @@ class DomainModel:
         near[empty], sharp[empty] = 0.0, 0.0
         integrity = np.ones(0 if dec is None else dec.E)
         if groups is not None and len(integrity):
-            of = groups.indices.reshape(len(Z), -1)
+            of = groups.indices.reshape(len(Z), -1) if sp.issparse(groups) else groups
             integrity = np.concatenate([np.mean(of[dec.edges[b, 0]] == of[dec.edges[b, 1]], axis=1) for b in blocks_of(dec.E)])
         if probs is not None and len(integrity):
             # Combine pre-FineStep consensus agreement with post-FineStep posterior co-membership so borders of
@@ -1941,17 +2036,17 @@ class DomainModel:
 
     def _programs(
         self, dec: SpatialComplex, X: np.ndarray | sp.spmatrix, mu: np.ndarray, keep_sp: np.ndarray, w_g: np.ndarray, t: Neighbourhood,
-        X_csc: sp.csc_matrix | None = None, X_csr: sp.csr_matrix | None = None, seen: np.ndarray | None = None, n_steps: int = 6,
+        X_csc: sp.csc_matrix | None = None, X_csr: sp.csr_matrix | None = None, seen: np.ndarray | None = None, n_steps: int = 6, most: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         """
-        The gene programs that neighbours share: leading directions V of the weighted matrix after it is averaged over the contacts, the scores A of the cells
+        The gene programs that neighbours share: at most so many (PROGRAMS) leading directions V of the weighted matrix after it is averaged over the contacts, the scores A of the cells
         that make them, V = X_w' A, and the means of the sections. seen: the cells that make them (all).
         """
         N, G = dec.N, int(np.sum(keep_sp))
         mm, rmm, sample_mu = self._weighted_products(dec, X, mu, keep_sp, w_g, X_csc=X_csc, X_csr=X_csr)
         smooth, spread = _averages(t, seen)
         U, s, Vt = _block_krylov_svd(
-            lambda V: smooth(mm(V)), lambda U: rmm(spread(U)), N, G, max(1, min(PROGRAMS, N - 1, G - 1)), n_steps=n_steps, extra=8,
+            lambda V: smooth(mm(V)), lambda U: rmm(spread(U)), N, G, max(1, min(most or PROGRAMS, N - 1, G - 1)), n_steps=n_steps, extra=8,
         )
         U, Vt = svd_flip(U, Vt, u_based_decision=False)
         there = _smoother_than_noise(smooth, mm(Vt.T), s)
@@ -2007,17 +2102,31 @@ class DomainModel:
             return F
 
         P = centred(np.concatenate(share_out(lambda b: products.of(Y[b], depth[b]).astype(np.float32), blocks_of(dec.N))))
-        S, sign = smooth(P), 2.0 * np.random.default_rng([8, 717]).integers(0, 2, (dec.N, 4)) - 1.0
-        left = float(np.mean(smooth(sign) ** 2))                                          # what averaging leaves of noise
-        noise = left * float(np.mean(one @ P ** 2))
+        sign = 2.0 * np.random.default_rng([8, 717]).integers(0, 2, (dec.N, 4)) - 1.0
+        left = float(np.mean(smooth(sign) ** 2))
+        p2_sum = sum(share_out(lambda b: float(one[b] @ np.sum(P[b].astype(np.float64) ** 2, axis=1)), blocks_of(dec.N)))
+        noise = left * (p2_sum / P.shape[1])
         if not np.isfinite(noise) or noise <= 1e-30:
             return np.zeros((len(products), 0)), np.zeros((dec.N, 0)), np.zeros((len(products), len(products)))
         known = square(centred(products.of_averages(smooth(Y)).astype(np.float32))) + noise * np.eye(len(products))
+        null_eigs = []
+        for q in range(4):
+            Sq = smooth((sign[:, [q]] * P).astype(np.float32))
+            null_eigs.append(float(eigh(square(Sq), known, eigvals_only=True)[-1]))
+            del Sq
+        chance = next_max(null_eigs)
+        S = smooth(P)
+        del P
         s, M = eigh(square(S), known)
-        chance = next_max([float(eigh(square(smooth((sign[:, [q]] * P).astype(np.float32))), known, eigvals_only=True)[-1]) for q in range(4)])
         s, M = s[s > chance][::-1], M[:, s > chance][:, ::-1]
+        if M.shape[1] == 0:
+            del S
+            return np.zeros((len(products), 0)), np.zeros((dec.N, 0)), np.linalg.inv(known)
         M = M * np.sign(M[np.abs(M).argmax(axis=0), np.arange(M.shape[1])]) * np.sqrt(left * float(one.sum()) * (1.0 - chance / s))
-        return M, spread(S @ (M / s)), np.linalg.inv(known)
+        Ms = (M / s).astype(np.float64)
+        proj = np.concatenate(share_out(lambda b: S[b].astype(np.float64) @ Ms, blocks_of(dec.N)))
+        del S
+        return M, spread(proj), np.linalg.inv(known)
 
     def _project_with_basis(
         self,
@@ -2145,6 +2254,9 @@ class DomainModel:
         N, code = dec.N, dec.sample_codes
         H = sp.csr_matrix((np.ones(N), (code, np.arange(N))), shape=(dec.n_samples, N))
         counts, binary = isinstance(X, _NullCenteredLog1pMatrix), isinstance(X, _BinaryCloglogMatrix) and not isinstance(X, _NullCenteredLog1pMatrix)
+        if not counts and not binary:
+            # On continuous inputs, X.sum(axis=1) cancels to 0 on centered/standardized matrices; row L2 norm tracks local technical amplitude!
+            depth = np.sqrt(np.asarray(X.multiply(X).sum(axis=1)).ravel() if sp.issparse(X) else np.sum(np.asarray(X, dtype=np.float64) ** 2, axis=1))
 
         def level(F: np.ndarray, w: np.ndarray, H: sp.csr_matrix = H) -> np.ndarray:
             """Mean of every section (or other group of cells, the rows of H), at each of its cells."""
@@ -2236,7 +2348,7 @@ class DomainModel:
                 N=len(ix), n_samples=dec.n_samples, sample_codes=code[ix], sample_indices=_group_indices_by_sample(code[ix], dec.n_samples),
                 G0=(sp.diags(1.0 / np.maximum(np.asarray(W.sum(axis=1)).ravel(), 1e-300)) @ W).tocsr(),
             )
-            values = between.trained_on(ix) if binary else X
+            values = between.trained_on(ix) if binary else (_seen_only_count_view(X, dec, seen, self._section_log_eff) if (counts and isinstance(X, _NullCenteredLog1pMatrix)) else X)
             try:
                 mu, keep, w = self._compute_spatial_gene_weights(half, values, row_idx=ix, X_csc=X_csc)
             except ValueError as problem:
@@ -2305,11 +2417,18 @@ class DomainModel:
         return min(1.0, asked * least)
 
     @staticmethod
-    def _shared(t: Neighbourhood, Z: np.ndarray, s: np.ndarray | None, dec: SpatialComplex) -> np.ndarray:
-        """Which columns of Z cells have in common with their contacts, by more than chance (all, if there are none)."""
+    def _agreed(t: Neighbourhood, Z: np.ndarray, s: np.ndarray | None, dec: SpatialComplex) -> np.ndarray:
+        """Which columns of Z cells have in common with their contacts, by more than chance."""
+        if Z.shape[1] == 0:
+            return np.zeros(0, dtype=bool)
         s = np.ones(dec.N) if s is None else s
         both = np.array(share_out(lambda j: [a.sum() for a in agreement(Z[:, [j]], s, t.contacts, dec.sample_codes, dec.n_samples)], list(range(Z.shape[1]))))
-        there = ndtr(-both[:, 0] / np.sqrt(np.maximum(both[:, 1], 1e-300))) < _NULL_ALPHA / Z.shape[1]
+        return ndtr(-both[:, 0] / np.sqrt(np.maximum(both[:, 1], 1e-300))) < _NULL_ALPHA / Z.shape[1]
+
+    @classmethod
+    def _shared(cls, t: Neighbourhood, Z: np.ndarray, s: np.ndarray | None, dec: SpatialComplex) -> np.ndarray:
+        """The same, or all of them if there are none."""
+        there = cls._agreed(t, Z, s, dec)
         return there if there.any() else ~there
 
     def _whole(self, dec: SpatialComplex, t: Neighbourhood, total: np.ndarray, z: np.ndarray, project, keep: bool) -> np.ndarray:
@@ -2373,6 +2492,8 @@ class DomainModel:
         given, order = dec_new, None
         if self._count_model_pg is not None and not is_raw_integer_counts(X_new):
             X_new, _ = maybe_recover_counts(X_new)
+        if self._count_model_pg is None and getattr(self, "_binary_model_pg", None) is None:
+            X_new = _in_double(X_new)
         if given is not None:
             order = self._cells_in_order(given, X_new)
             dec_new = given.taken_in(order)

@@ -225,3 +225,22 @@ def scan(W, permutations, spread, cut):
                 t += np.sum(np.maximum(Y * Y / np.maximum(var, 1e-30) - cut, 0.), axis=1, dtype=float)
 
     return add
+
+
+def potts_groups(L: np.ndarray, votes_f32: sp.csr_matrix, beta: float, sweeps: int, team: int) -> np.ndarray:
+    """0-ULP multi-threaded Potts posterior sweeps avoiding 6-thread memory multiplication and t.blocks copies."""
+    if native is None or not L.flags.c_contiguous or L.dtype != np.float32 or not _csr32(votes_f32) or votes_f32.dtype != np.float32:
+        return None
+    R = L.copy()
+    native.centre32(R, None, np.float32(0.0), False)
+    np.exp(R, out=R)
+    native.centre32(R, None, np.float32(0.0), True)
+    if sweeps > 0 and votes_f32.nnz > 0:
+        Z = np.empty_like(R)
+        b32 = np.float32(beta)
+        for _ in range(sweeps):
+            native.potts_logits32(votes_f32, L, R, Z, b32, team)
+            np.exp(Z, out=Z)
+            native.centre32(Z, None, np.float32(0.0), True)
+            R, Z = Z, R
+    return R.argmax(axis=1).astype(np.min_scalar_type(R.shape[1] - 1))

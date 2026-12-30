@@ -105,6 +105,8 @@ def _pack_fine(fine: FineStep | None, st: _ArrayStore) -> dict[str, Any] | None:
 def _unpack_fine(d: dict[str, Any] | None, arrs: Any) -> FineStep | None:
     if d is None:
         return None
+    if not isinstance(d, dict):
+        raise ValueError(f"Invalid manifest['domain_model']['fine'] structure: {type(d).__name__}")
     fine = FineStep()
     fine.pull = float(d.get("pull", 0.0))
     fine.first = _unpack_tuple_model(d["first"], arrs)

@@ -457,3 +457,15 @@ def test_pbx_empty_deflate_shard_end_to_end_and_standalone_signaling_parity(tmp_
     cc_pos = solstice.find_signaling(p_ok, lr)
     assert np.array_equal(cc_m.table["p_val"].to_numpy(), cc_kw.table["p_val"].to_numpy())
     assert np.array_equal(cc_m.table["p_val"].to_numpy(), cc_pos.table["p_val"].to_numpy())
+
+
+def test_genes_that_share_a_symbol_keep_apart_and_all_others_their_name(tmp_path):
+    rng = np.random.default_rng(3)
+    X = sp.csr_matrix(rng.poisson(2.0, (60, 6)).astype(np.float32))
+    c = np.column_stack(np.divmod(np.arange(60), 6)).astype(float)
+    names, ids = ["TBCE", "ACTB", "TBCE", "", "CD4", "TBCE_ENSG3"], [f"ENSG{i + 1}" for i in range(6)]
+    p = write_synthetic_pbx(tmp_path / "twice.pbx", X, c, names, gene_ids=ids)
+    found = load_pbx(p)[3]
+    assert list(found) == ["TBCE_ENSG1", "ACTB", "TBCE_ENSG3_1", "ENSG4", "CD4", "TBCE_ENSG3"]
+    result = solstice.find_signaling(p, lr_pairs=[("ACTB", "CD4")])
+    assert len(result.table) == 1

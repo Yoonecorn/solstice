@@ -2,6 +2,28 @@
 
 All notable changes to SOLSTICE are documented in this file.
 
+## v0.26.0 (2026-12-30)
+
+This release removes three size limits (three-dimensional tissues above 60,000 cells, more than 32 domains, more than 24 gene programs) and corrects how sequencing depth enters two of the statistics.
+
+- **Three-dimensional tissue of any size:** Above 60,000 cells, earlier versions replaced the Delaunay complex by nearest neighbours. The complex is now built tile by tile for any number of cells (and for flat tissue above 2 million), and does not depend on how the tissue is divided. One million cells take about 1.3 GB. Almost nothing is exchanged past a wall one cell thick any more (up to 3.4% of the boundary weight before, at most 0.03% now). Stacks of serial sections are recognized however they are tilted.
+- **As many domains as there are:** The number of leaves and of gene programs doubles for as long as this shows more domains. Simulated tissues with 48, 80 and 108 domains are recovered (adjusted Rand index of 0.98 or more), where v0.25.0 often found half of them or fewer.
+- **Sender and receiver cell types (`by_cell_type`):** Cells are now compared only with cells that were captured equally well. In simulated tissue with fivefold differences in depth and no signaling, up to 89% of the rows were called at q < 0.05; now at most 1% are. The table describes enrichment where cell types touch; whether cells respond is what `table` says.
+- **Mouse ligand-receptor pairs:** `resource="mouse"` uses the official mouse symbols (`Il6ra`, `Kitl`, `Fasl`, `Fgf15`, and so on) and leaves out genes that mice do not have. The human list uses `PTPRC` in place of its alias `CD45`.
+- **Expected values of counts:** One formula, exact to about 1e-8, replaces two approximations that did not meet at a mean of 15 counts. Dense and sparse input give the same domains, and noise whose strength changes across the tissue is no longer split in two.
+- **Spatial genes:** The residual of each gene follows how much it varies beyond counting noise. More weak markers are found in very uneven data, with no more false calls.
+- **Fixes:** Slides with many empty cells no longer stop with an error. Damaged model files give a clear error. Genes in `.pbx` files that share a symbol are told apart by their identifiers. The optional GPU install is `solstice-spatial[cuda]`.
+- **Memory:** Large tissue needs 10 to 14% less (one million cells and 5,000 genes: 5.4 GiB in place of 6.3 GiB), with the same domains.
+- **Stability:** After 10% of the counts are removed, 27 of 240 refits change their domains strongly (adjusted Rand index below 0.8) when the number is left open, and 34 when it is given; it was 35 and 46.
+
+**Tradeoffs**
+
+- **Accuracy on real slides:** On 15 public slides the mean adjusted Rand index rises from 0.674 to 0.677 when the number of domains is given and falls from 0.616 to 0.610 when it is left open; the medians go from 0.669 to 0.657 and stay at 0.601. On 18 Allen brain slides both means move by 0.001. Single slides move by between -0.06 and +0.10.
+- **Time:** Real slides take about 8% longer (geometric mean of 42 slides), tissue of 300,000 to 2 million cells 3 to 10% longer. Where 12 or more domains are found, a second and finer look is taken: one real slide with 12 domains now takes 16 seconds and 1.6 GiB in place of 9 seconds and 0.5 GiB, and a simulated tissue with 108 domains about 7 times as long as before.
+- **Narrow gaps in three dimensions:** Two sheets of cells that face each other across an empty gap of less than about two cell spacings are still linked, at times more strongly than before.
+- **Structureless tissue:** One of 48 slides of 65,000 cells with varied inputs (log-normalized, very uneven depth, counts not recoverable) is still split; v0.25.0 split three.
+- **Constants:** Seven internal constants remain open, none of them new.
+
 ## v0.25.0 (2026-12-29)
 
 - **Executable Quickstart & AnnData / SpatialData Interoperability:** `fit_anndata()` accepts `find_svgs` as an alias for `run_svgs`, writes standard `squidpy` / `LIANA+` / `Scanpy` spatial graph slots (`obsp["spatial_connectivities"]`, `obsp["spatial_distances"]`, `uns["spatial_neighbors"]`), duck-types `SpatialData` containers (`table_key`), accepts explicit `layer=`, handles duplicate `var_names` in `transform_anndata()`, supports read-only `backed="r"` `.h5ad` files, and falls back cleanly to `obsm["X_spatial"]` or `obs[["x_centroid", "y_centroid"]]` / `obs[["x", "y"]]`.

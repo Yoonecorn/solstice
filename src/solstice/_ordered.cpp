@@ -1094,6 +1094,50 @@ template <class T> static T centre(Array<T> logits, const py::object& previous, 
     return finish ? normalize(n, w, p, q) : arrange(n, w, p, q, beta);
 }
 
+
+// Single-sweep Potts mean-field logits: out[i, k] = L[i, k] + beta * sum_{p} w[p] * R[col[p], k] - max_k.
+// Preserves exact left-to-right CSR summation order per row in float32; NumPy evaluates exp(out, out=out).
+static void potts_logits32(const py::object& V_csr, const Array<float>& L, const Array<float>& R,
+                           Array<float> out, float beta, int team) {
+    Rows<float> V(V_csr);
+    int n = length(L, 2), w = length(L, 2, 1);
+    require(V.n == n && V.g == n && length(R, 2) == n && R.shape(1) == w
+            && length(out, 2) == n && out.shape(1) == w && w > 0 && team > 0,
+            "invalid potts_logits32 dimensions");
+    const int* ptr = V.ptr.data();
+    const int* col = V.col.data();
+    const float* val = V.value.data();
+    const float* l_ptr = L.data();
+    const float* r_ptr = R.data();
+    float* o_ptr = out.mutable_data();
+    {
+        py::gil_scoped_release unlocked;
+        parallel(n, team, 1, [&](int lo, int hi, int) {
+            std::vector<float> acc(w);
+            for (int i = lo; i < hi; ++i) {
+                std::fill(acc.begin(), acc.end(), 0.0f);
+                for (int p = ptr[i]; p < ptr[i + 1]; ++p) {
+                    const float wp = val[p];
+                    const float* r_row = r_ptr + (size_t)col[p] * w;
+#pragma omp simd
+                    for (int k = 0; k < w; ++k)
+                        acc[k] += wp * r_row[k];
+                }
+                const float* l_row = l_ptr + (size_t)i * w;
+                float* o_row = o_ptr + (size_t)i * w;
+                float mx = -std::numeric_limits<float>::infinity();
+                for (int k = 0; k < w; ++k) {
+                    float v_k = l_row[k] + beta * acc[k];
+                    o_row[k] = v_k;
+                    mx = std::max(mx, v_k);
+                }
+                for (int k = 0; k < w; ++k)
+                    o_row[k] -= mx;
+            }
+        });
+    }
+}
+
 } // namespace
 
 PYBIND11_MODULE(_ordered, m) {
@@ -1150,4 +1194,5 @@ PYBIND11_MODULE(_ordered, m) {
     m.def("patches", &patches);
     m.def("centre32", &centre<float>, py::arg("x").noconvert(), py::arg("old"), py::arg("beta"), py::arg("finish"));
     m.def("centre64", &centre<double>, py::arg("x").noconvert(), py::arg("old"), py::arg("beta"), py::arg("finish"));
+    m.def("potts_logits32", &potts_logits32, py::arg("v"), py::arg("l"), py::arg("r"), py::arg("out").noconvert(), py::arg("beta"), py::arg("team"));
 }

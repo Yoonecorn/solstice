@@ -12,8 +12,8 @@ https://github.com/user-attachments/assets/cd3b07a4-be65-427e-be07-d0072885326e
 
 ![SOLSTICE benchmarks across 15 real slides, scaling, and controls](figures/fig_benchmarks.png)
 
-- **Highest domain accuracy across real slides:** SOLSTICE reaches a median ARI of **0.67** when given the domain count and **0.60** when inferring it automatically across 15 public human cortex and mouse imaging slides, outperforming STAGATE, BANKSY, GraphST, BayesSpace, SpaGCN, and Scanpy + Leiden.
-- **Fast on CPU and scales to millions of cells:** Real slides finish in a geometric mean of **7.3 seconds** and **0.58 GiB** of memory on 8 CPU threads, and a 2-million-cell, 5,000-gene tissue completes in under **7 minutes** using **14 GiB** of RAM.
+- **Highest domain accuracy across real slides:** SOLSTICE reaches a median ARI of **0.66** when given the domain count and **0.60** when inferring it automatically across 15 public human cortex and mouse imaging slides, outperforming STAGATE, BANKSY, GraphST, BayesSpace, SpaGCN, and Scanpy + Leiden.
+- **Fast on CPU and scales to millions of cells:** Real slides finish in a geometric mean of **8.1 seconds** and **0.60 GiB** of memory on 8 CPU threads, and a 2-million-cell, 5,000-gene tissue completes in **8.3 minutes** using **13 GiB** of RAM.
 - **Strict false-discovery control and invariance:** Zero false calls across 480 adversarial null, depth-gradient, mixed cell-size, and geometric invariance checks (with roughly 1 false split per 100 correlated random-noise controls), alongside **0.941** cortical layer marker AUROC across human DLPFC slides.
 
 ## Cell-Cell Signaling
@@ -27,14 +27,14 @@ https://github.com/user-attachments/assets/cd3b07a4-be65-427e-be07-d0072885326e
 
 ![SOLSTICE tissue domains, non-convex lumen diffusion, and breast cancer tumor microenvironment](figures/fig1_domains_and_tme.png)
 
-SOLSTICE models transport directly on the cellular tissue mesh rather than straight-line Euclidean disks, keeping molecular diffusion from leaking across empty lumens, cavities, or anatomical fissures while transferring fitted domains to unseen slides without retraining.
+SOLSTICE models transport directly on the cellular tissue mesh rather than straight-line Euclidean disks, keeping molecular diffusion from leaking across empty lumens, cavities, or anatomical fissures. The mesh is built the same way for any number of cells in two or three dimensions, and regions are counted without a preset maximum. Fitted domains transfer to unseen slides without retraining.
 
 ## Install
 
 ```bash
 pip install solstice-spatial              # CPU with prebuilt C++17 wheels (Python 3.10–3.14)
 pip install "solstice-spatial[anndata]"   # optional AnnData / Scanpy integration
-pip install "solstice-spatial[gpu]"       # optional PyTorch CUDA acceleration
+pip install "solstice-spatial[cuda]"      # optional PyTorch CUDA acceleration
 ```
 
 ## Quickstart
@@ -68,7 +68,9 @@ SOLSTICE builds an intrinsic coordinate frame and cellular neighborhood graph fr
 
 ## Limitations & Tradeoffs
 
-- **Correlated random noise:** On pure correlated Gaussian noise with no spatial domains, automatic domain-count selection produces roughly 1 false split per 100 runs.
+- **Correlated random noise:** On pure correlated Gaussian noise with no spatial domains, automatic domain-count selection produces roughly 1 false split per 100 runs. Log-normalized data with very uneven depth, from which counts cannot be recovered, can also be split where there is nothing to find (1 of 48 structureless slides of 65,000 cells with varied inputs).
+- **Narrow gaps in 3D:** Two sheets of cells that face each other across an empty gap of less than about two cell spacings are still linked.
+- **Many domains take longer:** Where 12 or more domains are found, the tissue is looked at a second time in finer detail; a simulated tissue with 108 domains took about 7 times as long as when at most 32 were looked for.
 - **Signaling memory, range & flipping slopes:** Large signaling runs use more memory (~21 GB at 640,000 cells), long ligand ranges compress modestly (~1.5x), and spatially flipping receptor slopes still trigger 8–19% false calls at p < 0.05.
 - **Zero user tuning knobs:** Seven internal mathematical constants remain documented in source (see [CHANGELOG.md](CHANGELOG.md) for the full audit history and earlier release benchmarks).
 

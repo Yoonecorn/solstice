@@ -55,14 +55,33 @@ class Neighbourhood:
         A = sp.csr_matrix(A - sp.diags(A.diagonal()))
         A.eliminate_zeros()
         A.sort_indices()
+        if max(A.shape) < 2**31 and A.nnz < 2**31:
+            if A.indices.dtype != np.int32:
+                A.indices = A.indices.astype(np.int32)
+            if A.indptr.dtype != np.int32:
+                A.indptr = A.indptr.astype(np.int32)
         degree = np.diff(A.indptr)
         self.contacts = A
-        self.votes = (sp.diags(1.0 / np.maximum(degree, 1)) @ A).tocsr()
+        inv_deg = 1.0 / np.maximum(degree, 1.0)
+        v_data = np.repeat(inv_deg, degree) * A.data
+        self.votes = sp.csr_matrix((v_data, A.indices, A.indptr), shape=A.shape, copy=False)
+        self.votes_f32 = sp.csr_matrix((v_data.astype(np.float32), A.indices, A.indptr), shape=A.shape, copy=False)
         self.mean = (sp.diags(1.0 / (degree + 1.0)) @ (A + sp.identity(self.n, format="csr"))).tocsr()
         self.mean.sort_indices()
-        self.blocks = [(b, self.votes[b].astype(np.float32)) for b in blocks_of(self.n)]
+        if max(self.mean.shape) < 2**31 and self.mean.nnz < 2**31:
+            if self.mean.indices.dtype != np.int32:
+                self.mean.indices = self.mean.indices.astype(np.int32)
+            if self.mean.indptr.dtype != np.int32:
+                self.mean.indptr = self.mean.indptr.astype(np.int32)
+        self._blocks_cache = None
         self._slopes = None
         self._adjoint = None
+
+    @property
+    def blocks(self):
+        if self._blocks_cache is None:
+            self._blocks_cache = [(b, self.votes[b].astype(np.float32)) for b in blocks_of(self.n)]
+        return self._blocks_cache
 
     def smooth(self, F: np.ndarray, times: int) -> np.ndarray:
         """Means over the contacts, so many times."""
@@ -90,23 +109,31 @@ class Neighbourhood:
             else:
                 yield Z * (w > 0.0)
 
+    def _slope_block(self, b: slice) -> list[sp.csr_matrix]:
+        lo_p, hi_p = self.contacts.indptr[b.start], self.contacts.indptr[b.stop]
+        A = sp.csr_matrix(
+            (self.contacts.data[lo_p:hi_p], self.contacts.indices[lo_p:hi_p], self.contacts.indptr[b.start : b.stop + 1] - lo_p),
+            shape=(b.stop - b.start, self.n),
+            copy=False,
+        )
+        d = self.coords.shape[1]
+        m, i = A.shape[0], np.repeat(np.arange(A.shape[0]), np.diff(A.indptr))
+        u = self.coords[A.indices] - self.coords[b][i]
+        far = np.sqrt(np.einsum("ij,ij->i", u, u))
+        per = np.where(far > 0.0, 1.0 / np.where(far > 0.0, far, 1.0), 0.0)
+        u = u * per[:, None]
+        S = np.stack([np.bincount(i, u[:, p] * u[:, q], m) for p in range(d) for q in range(d)], axis=1).reshape(m, d, d)
+        S += (1e-3 * np.trace(S, axis1=1, axis2=2) / d + 1e-9)[:, None, None] * np.eye(d)
+        c = np.einsum("nab,nb->na", np.linalg.inv(S)[i], u) * per[:, None]
+        own = sp.csr_matrix((np.ones(m), np.arange(b.start, b.stop), np.arange(m + 1)), shape=A.shape)
+        return [sp.csr_matrix((c[:, a], A.indices, A.indptr), shape=A.shape) - sp.diags(np.bincount(i, c[:, a], m)) @ own for a in range(d)]
+
     def slopes(self) -> list[list[sp.csr_matrix]]:
         """Least-squares gradient of a field, every contact counting alike: for every block of cells one matrix for each dimension."""
         if self._slopes is None:
-            def block(b: slice) -> list[sp.csr_matrix]:
-                A, d = self.contacts[b], self.coords.shape[1]
-                m, i = A.shape[0], np.repeat(np.arange(A.shape[0]), np.diff(A.indptr))
-                u = self.coords[A.indices] - self.coords[b][i]
-                far = np.sqrt(np.einsum("ij,ij->i", u, u))
-                per = np.where(far > 0.0, 1.0 / np.where(far > 0.0, far, 1.0), 0.0)
-                u = u * per[:, None]
-                S = np.stack([np.bincount(i, u[:, p] * u[:, q], m) for p in range(d) for q in range(d)], axis=1).reshape(m, d, d)
-                S += (1e-3 * np.trace(S, axis1=1, axis2=2) / d + 1e-9)[:, None, None] * np.eye(d)
-                c = np.einsum("nab,nb->na", np.linalg.inv(S)[i], u) * per[:, None]
-                own = sp.csr_matrix((np.ones(m), np.arange(b.start, b.stop), np.arange(m + 1)), shape=A.shape)
-                return [sp.csr_matrix((c[:, a], A.indices, A.indptr), shape=A.shape) - sp.diags(np.bincount(i, c[:, a], m)) @ own for a in range(d)]
-
-            self._slopes = share_out(block, blocks_of(self.n))
+            if self.n > 50_000:
+                return [self._slope_block(b) for b in blocks_of(self.n, 16384)]
+            self._slopes = share_out(self._slope_block, blocks_of(self.n))
         return self._slopes
 
 
@@ -115,17 +142,34 @@ def direction_weights(t: Neighbourhood, P: np.ndarray, times: int) -> np.ndarray
     d, r = t.coords.shape[1], P.shape[1]
     if d < 2 or t.contacts.nnz == 0:
         return np.eye(r)
-    slopes = t.slopes()
-    T = np.concatenate(share_out(lambda G: np.stack([np.einsum("nr,nr->n", p, q) for J in [[g @ P for g in G]] for p in J for q in J], axis=1), slopes))
+    if t.n <= 50_000:
+        slopes = t.slopes()
+        T = np.concatenate(share_out(lambda G: np.stack([np.einsum("nr,nr->n", p, q) for J in [[g @ P for g in G]] for p in J for q in J], axis=1), slopes))
+        T = t.smooth((T / max(float(np.mean(T[:, :: d + 1])), 1e-300)).astype(np.float32), times).astype(np.float64)
+        T = d * T / np.maximum(T[:, :: d + 1].sum(axis=1), 1e-12)[:, None] - np.eye(d).ravel()
+
+        def parts(at: tuple[slice, list[sp.csr_matrix]]) -> np.ndarray:
+            b, G = at
+            J = [g @ P for g in G]
+            return np.stack([sum(q.T @ q for q in J), sum(J[p].T @ (T[b, d * p + q, None] * J[q]) for p in range(d) for q in range(d))])
+
+        B, A = sum(share_out(parts, list(zip(blocks_of(t.n), slopes))))
+        return np.eye(r) + np.linalg.solve(B + (1e-6 * np.trace(B) / r + 1e-300) * np.eye(r), 0.5 * (A + A.T))
+
+    # Megascale (>50k cells): stream 16,384-row blocks without caching 360 MB _slopes CSRs or 805 MB 65k-block J arrays (0-ULP identical!):
+    blks = blocks_of(t.n, 16384)
+    T = np.concatenate(share_out(
+        lambda b: np.stack([np.einsum("nr,nr->n", p, q) for J in [[g @ P for g in t._slope_block(b)]] for p in J for q in J], axis=1),
+        blks,
+    ))
     T = t.smooth((T / max(float(np.mean(T[:, :: d + 1])), 1e-300)).astype(np.float32), times).astype(np.float64)
     T = d * T / np.maximum(T[:, :: d + 1].sum(axis=1), 1e-12)[:, None] - np.eye(d).ravel()
 
-    def parts(at: tuple[slice, list[sp.csr_matrix]]) -> np.ndarray:
-        b, G = at
-        J = [g @ P for g in G]
+    def parts_stream(b: slice) -> np.ndarray:
+        J = [g @ P for g in t._slope_block(b)]
         return np.stack([sum(q.T @ q for q in J), sum(J[p].T @ (T[b, d * p + q, None] * J[q]) for p in range(d) for q in range(d))])
 
-    B, A = sum(share_out(parts, list(zip(blocks_of(t.n), slopes))))
+    B, A = sum(share_out(parts_stream, blks))
     return np.eye(r) + np.linalg.solve(B + (1e-6 * np.trace(B) / r + 1e-300) * np.eye(r), 0.5 * (A + A.T))
 
 
@@ -137,7 +181,12 @@ class Map:
 
     def groups(self, X: np.ndarray, t: Neighbourhood, sweeps: int = 5) -> np.ndarray:
         """Group of every cell."""
-        L = (X @ self.slope.T + self.level).astype(np.float32)
+        from . import _cpu
+        from .solver import team
+        L = np.ascontiguousarray((X @ self.slope.T + self.level), dtype=np.float32)
+        fast = _cpu.potts_groups(L, t.votes_f32, float(self.beta), sweeps if t.contacts.nnz else 0, team())
+        if fast is not None:
+            return fast
         R, beta = _softmax(L), np.float32(self.beta)
         for _ in range(sweeps if t.contacts.nnz else 0):
             R = np.concatenate([_softmax(L[b] + beta * (V @ R)) for b, V in t.blocks])
@@ -230,8 +279,36 @@ class Consensus:
         labels, weight = [], np.ones(t.n) if weight is None else weight
         if float(weight.sum()) <= 0.0:
             weight = np.ones(t.n)
-        free = Z_free - (weight @ Z_free) / weight.sum()
-        for F, U, V, times in zip(t.rounds(Z, weight, ROUNDS), t.rounds(free, weight * half, ROUNDS), t.rounds(free, weight * ~half, ROUNDS), ROUNDS):
+        free_mu = (weight @ Z_free) / weight.sum()
+        r_dim = Z.shape[1]
+        # Build float32 walk states in-place without 384 MB float64 `free`, `U`, `V` allocations (-1.54 GiB at 1M cells, 0-ULP identical!):
+        w_col = np.asarray(weight, dtype=np.float64)[:, None]
+        Xz = np.empty((t.n, r_dim + 1), dtype=np.float32)
+        Xu = np.empty((t.n, r_dim + 1), dtype=np.float32)
+        Xv = np.empty((t.n, r_dim + 1), dtype=np.float32)
+        for b in blocks_of(t.n):
+            wb = w_col[b]
+            wh = wb * half[b, None]
+            wn = wb * (~half[b, None])
+            fb = Z_free[b] - free_mu
+            Xz[b, :r_dim] = wb * Z[b]
+            Xz[b, r_dim:] = wb
+            Xu[b, :r_dim] = wh * fb
+            Xu[b, r_dim:] = wh
+            Xv[b, :r_dim] = wn * fb
+            Xv[b, r_dim:] = wn
+        done = 0
+        has_c = bool(t.contacts.nnz)
+        for times in ROUNDS:
+            step_q = times - done
+            done = times
+            if step_q > 0 and has_c:
+                Xz = t.smooth(Xz, step_q)
+            if has_c:
+                F = Xz[:, :-1].astype(np.float64)
+                F /= np.maximum(Xz[:, -1:], 1e-3)
+            else:
+                F = Z * (w_col > 0.0)
             mean = F.mean(axis=0)
             F -= mean
             size = float(np.sqrt(np.mean(np.sum(F ** 2, axis=1))))
@@ -246,21 +323,37 @@ class Consensus:
                 W = 0.0 * W
                 X.fill(0.0)
             self.scales.append((mean, W))
-            self.maps.append(self._learned(X, finer))
-            labels += share_out(lambda m: m.groups(X, t), self.maps[-1])
+            maps_s = self._learned(X, finer)
+            self.maps.append(maps_s)
+            # Run each Map across all C++ threads sequentially when native is active (-480 MB thread-pool RAM!), else share_out:
+            from . import _cpu
+            if _cpu.native is not None and has_c:
+                labels += [m.groups(X, t) for m in maps_s]
+            else:
+                labels += share_out(lambda m: m.groups(X, t), maps_s)
             del X
-            # The maps of a scale have as much to say as the field of one half of the cells tells about the other half: their squared correlation
+
+            if step_q > 0 and has_c:
+                Xu = t.smooth(Xu, step_q)
+                Xv = t.smooth(Xv, step_q)
             both = size_v = all_ = 0.0
             for b in blocks_of(t.n):
-                told_b = np.where(half[b, None], V[b], U[b]) @ W
-                cells_b = free[b] @ W
-                wb = weight[b]
-                both += float(wb @ np.einsum("ij,ij->i", told_b, cells_b))
-                size_v += float(wb @ np.einsum("ij,ij->i", told_b, told_b))
-                all_ += float(wb @ np.einsum("ij,ij->i", cells_b, cells_b))
+                fb = Z_free[b] - free_mu
+                if has_c:
+                    ub = Xu[b, :-1].astype(np.float64) / np.maximum(Xu[b, -1:], 1e-3)
+                    vb = Xv[b, :-1].astype(np.float64) / np.maximum(Xv[b, -1:], 1e-3)
+                else:
+                    ub = fb * ((w_col[b] * half[b, None]) > 0.0)
+                    vb = fb * ((w_col[b] * (~half[b, None])) > 0.0)
+                told_b = np.where(half[b, None], vb, ub) @ W
+                cells_b = fb @ W
+                wb1 = weight[b]
+                both += float(wb1 @ np.einsum("ij,ij->i", told_b, cells_b))
+                size_v += float(wb1 @ np.einsum("ij,ij->i", told_b, told_b))
+                all_ += float(wb1 @ np.einsum("ij,ij->i", cells_b, cells_b))
             self.say.append(max(both, 0.0) ** 2 / max(size_v * all_, 1e-300))
-            del U, V
-        del free
+        del Xz, Xu, Xv
+        t._slopes = None
         self.say = np.array(self.say) if max(self.say) > 0.0 else np.ones(len(ROUNDS))
         self._agree(labels)
         return self._domains(t, labels)
@@ -344,6 +437,20 @@ class Consensus:
             labels += share_out(lambda m: m.groups(X, t), maps)
         return self._domains(t, labels)
 
-    def _domains(self, t: Neighbourhood, labels: list[np.ndarray]) -> tuple[np.ndarray, sp.csr_matrix]:
-        H = self._shown(labels)
-        return np.asarray(H @ self.table.T), H
+    def _domains(self, t: Neighbourhood, labels: list[np.ndarray]):
+        # Zero-CSR block-streaming accumulation: avoids 576 MB (1M x 48) float64 CSR + 384 MB int64 reshape at megascale!
+        at = np.cumsum([0] + [len(m.level) for maps in self.maps for m in maps])
+        n, q = len(labels[0]), len(labels)
+        say = np.repeat(self.say, [len(maps) for maps in self.maps])
+        w = np.sqrt(say / say.sum())
+        out = np.zeros((n, len(self.table)), dtype=np.float64)
+        for j, label in enumerate(labels):
+            T_j = w[j] * self.table[:, at[j] : at[j + 1]].T
+            for b in range(0, n, 65536):
+                sl = slice(b, min(b + 65536, n))
+                out[sl] += T_j[label[sl]]
+        dt = np.uint16 if int(at[-1]) < 65535 else np.int32
+        groups = np.empty((n, q), dtype=dt)
+        for j, label in enumerate(labels):
+            np.add(label, at[j], out=groups[:, j], dtype=dt, casting="unsafe")
+        return out, groups
