@@ -78,10 +78,10 @@ Full release notes and archived benchmark tables live in [CHANGELOG.md](CHANGELO
 
 ```bibtex
 @software{tarashansky2026solstice,
-  author = {Tarashansky, Alexander},
-  title = {SOLSTICE: Spatial Operator Learning for Signaling, Tissue Interfaces, and Cellular Ecosystems},
-  year = {2026},
-  publisher = {OpenEvidence},
-  url = {https://github.com/openevidence/solstice}
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {SOLSTICE: Unified Zero-Tuning Spatial Operator Learning for Tissue Domains, Spatially Variable Genes, and Causal Cell-Cell Signaling},
+  year    = {2026},
+  url     = {https://github.com/openevidence/solstice},
+  note    = {Corresponding author: OpenEvidence}
 }
 ```
