@@ -21,6 +21,9 @@ _INDEX_LIMIT = np.iinfo(np.int32).max
 _REAL = (np.dtype('float32'), np.dtype('float64'))
 
 
+_IDX_DTYPES = (np.dtype("int32"), np.dtype("int64"))
+
+
 def _csr32(A):
     return (native is not None and A.format == "csr" and min(A.shape) > 0
             and max(A.shape) < _INDEX_LIMIT and A.nnz < _INDEX_LIMIT
@@ -28,23 +31,49 @@ def _csr32(A):
             and len(A.data) == len(A.indices) == A.nnz)
 
 
+def _csr_native(A):
+    if (native is None or A.format != "csr" or min(A.shape) <= 0
+            or max(A.shape) >= _INDEX_LIMIT
+            or A.indptr.dtype not in _IDX_DTYPES or A.indices.dtype not in _IDX_DTYPES
+            or len(A.data) != A.nnz or len(A.indices) != A.nnz):
+        return False
+    if A.indptr.dtype == np.int32 and A.nnz >= _INDEX_LIMIT:
+        return False
+    return True
+
+
+def _as_native_csr(A):
+    """Ensure CSR indptr/indices match one of our 3 native C++17 index pairs: (i32,i32), (i64,i32), (i64,i64)."""
+    if A.indptr.dtype == np.int32 and A.indices.dtype == np.int64:
+        return sp.csr_matrix((A.data, A.indices, A.indptr.astype(np.int64)), shape=A.shape, copy=False)
+    return A
+
+
 class Bands:
-    """A lazy index for repeated products with one immutable CSR matrix."""
+    """A lazy index for repeated products with one immutable CSR matrix (native C++17 for int32 and int64 CSR)."""
 
     def __init__(self, A, team):
         self.A = A
         n, g = A.shape
         self._index = None
-        if _csr32(A) and A.has_canonical_format and A.dtype == np.float64:
+        if _csr_native(A) and A.has_canonical_format and A.dtype == np.float64:
+            A_use = _as_native_csr(A)
             # 1024 rows of a 32-column right operand occupy 256 KiB.
             # Spend at most one extra cut per nonzero for a very sparse A.
-            bands = min(max(team, -(-g // 1024)), max(1, A.nnz // n))
-            self._index = native.Bands(A, -(-g // bands), team)
+            bands = min(max(team, -(-g // 1024)), max(1, A_use.nnz // n))
+            w_band = -(-g // bands)
+            if A_use.indptr.dtype == np.int32 and A_use.indices.dtype == np.int32:
+                self._index = native.Bands(A_use, w_band, team)
+            elif A_use.indices.dtype == np.int32 and hasattr(native, "Bands64_32"):
+                self._index = native.Bands64_32(A_use, w_band, team)
+            elif hasattr(native, "Bands64"):
+                self._index = native.Bands64(A_use, w_band, team)
         self.rows = np.arange(n, dtype=np.int32 if self._index is not None else np.intp)
 
     def variation(self, inv, W, team):
-        if self._index is None or not _csr32(W) or W.dtype != np.float64:
+        if self._index is None or not _csr_native(W) or W.dtype != np.float64:
             return None
+        W = _as_native_csr(W)
         d = np.asarray(W.sum(axis=1)).ravel()
         diagonal, cross = self._index.variation(W, inv, d, team)
         return np.maximum(0., diagonal - cross)
@@ -90,15 +119,28 @@ def forms(X, G):
     a time. X and G remain immutable until all blocks have been processed.
     """
     fast = None
-    if _csr32(X) and _csr32(G) and G.dtype == np.float64 and X.dtype in _REAL and X.has_canonical_format:
-        fast = (native.Forms32 if X.dtype == np.float32 else native.Forms64)(X, G)
+    if _csr_native(X) and _csr_native(G) and G.dtype == np.float64 and X.dtype in _REAL and X.has_canonical_format:
+        X_u, G_u = _as_native_csr(X), _as_native_csr(G)
+        is32 = X_u.dtype == np.float32
+        if X_u.indptr.dtype == np.int32 and G_u.indptr.dtype == np.int32:
+            fast = (native.Forms32 if is32 else native.Forms64)(X_u, G_u)
+        elif X_u.indices.dtype == np.int32 and G_u.indptr.dtype == np.int32 and hasattr(native, "Forms64_64_32"):
+            fast = (native.Forms32_64_32 if is32 else native.Forms64_64_32)(X_u, G_u)
+        elif G_u.indptr.dtype == np.int32 and hasattr(native, "Forms64_64_g32"):
+            fast = (native.Forms32_64_g32 if is32 else native.Forms64_64_g32)(X_u, G_u)
+        elif hasattr(native, "Forms64_64"):
+            if X_u.indices.dtype == np.int32:
+                X_u = sp.csr_matrix((X_u.data, X_u.indices.astype(np.int64), X_u.indptr.astype(np.int64)), shape=X_u.shape, copy=False)
+            if G_u.indices.dtype == np.int32 or G_u.indptr.dtype == np.int32:
+                G_u = sp.csr_matrix((G_u.data, G_u.indices.astype(np.int64), G_u.indptr.astype(np.int64)), shape=G_u.shape, copy=False)
+            fast = (native.Forms32_64 if is32 else native.Forms64_64)(X_u, G_u)
 
     def evaluate(span):
         lo, hi = span
         W = G[lo:hi]
         P = W @ G
-        if fast is not None and _csr32(P):
-            return fast.sum(lo, P)
+        if fast is not None and _csr_native(P):
+            return fast.sum(lo, _as_native_csr(P))
         A, B, C = X[lo:hi], W @ X, P @ X
         return (np.bincount(A.indices, weights=A.data.astype(float) ** 2, minlength=X.shape[1]),
                 np.asarray(A.multiply(B).sum(axis=0), dtype=float).ravel(),
@@ -109,12 +151,22 @@ def forms(X, G):
 
 
 def walk(P, F, times, team):
-    """Fast graph power, or None when SciPy must perform the products."""
-    if not _csr32(P) or F.dtype not in _REAL or not 0 < times < _INDEX_LIMIT:
+    """Fast graph power (int32 or int64 CSR), or None when SciPy must perform the products."""
+    if not _csr_native(P) or F.dtype not in _REAL or not 0 < times < _INDEX_LIMIT:
         return None
+    P = _as_native_csr(P)
     if P.dtype != F.dtype:
-        P = sp.csr_matrix((P.data.astype(F.dtype), P.indices, P.indptr), shape=P.shape)
-    out = (native.walk32 if F.dtype == np.float32 else native.walk64)(P, F, times, team)
+        P = sp.csr_matrix((P.data.astype(F.dtype), P.indices, P.indptr), shape=P.shape, copy=False)
+    is32 = F.dtype == np.float32
+    if P.indptr.dtype == np.int32 and P.indices.dtype == np.int32:
+        fn = native.walk32 if is32 else native.walk64
+    elif P.indices.dtype == np.int32 and hasattr(native, "walk64_64_32"):
+        fn = native.walk32_64_32 if is32 else native.walk64_64_32
+    elif hasattr(native, "walk64_64"):
+        fn = native.walk32_64 if is32 else native.walk64_64
+    else:
+        return None
+    out = fn(P, F, times, team)
     # Following operations reduce along contiguous axes in a different order.
     if not F.flags.c_contiguous:
         result = np.empty_like(F)

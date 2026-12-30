@@ -728,6 +728,7 @@ class FineStep:
         self.steps: list[tuple] = []
         self.found: list[dict] = []
         self.last = self.first = None
+        self.pull: float = 0.0
 
     def fit(self, Z, Z_free, s, W, z, A, groups, strata, add: bool) -> "FineStep":
         """

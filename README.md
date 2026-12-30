@@ -51,8 +51,8 @@ adata = model.fit_anndata(
 )
 domains = adata.obs["solstice_domain"]
 
-# Transfer the fitted model to an unseen slide without retraining
-unseen = model.transform_anndata(unseen_adata, spatial_key="spatial")
+# Transfer the fitted model to an unseen slide (writes unseen_adata.obs["solstice_domain"])
+res = model.transform_anndata(unseen_adata, spatial_key="spatial")
 
 # Or pass a .pbx spatial file or HTTPS URL directly (zero extra dependencies)
 domains = model.fit("tissue.pbx")
@@ -74,7 +74,7 @@ SOLSTICE builds an intrinsic coordinate frame and cellular neighborhood graph fr
 
 ## Citation & License
 
-Full release notes and archived benchmark tables live in [CHANGELOG.md](CHANGELOG.md). Released under the [MIT License](LICENSE).
+Reproduce benchmarks and all five null classes locally with `python3 benchmarks/reproduce.py --quick` (or `--all --data-dir ./data`). Full release notes and archived benchmark tables live in [CHANGELOG.md](CHANGELOG.md). Released under the [MIT License](LICENSE).
 
 ```bibtex
 @software{tarashansky2026solstice,

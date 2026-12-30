@@ -455,6 +455,7 @@ def find_svgs(
     batch_genes: int | None = None,
     seed: int = 0,
     _allow_count_model: bool = True,
+    n_threads: int | None = None,
 ) -> SVGResult:
     """
     Discover calibrated SVGs in native 2D, 3D, or multi-sample tissues across broad, focal, and periodic patterns.
@@ -462,6 +463,26 @@ def find_svgs(
     Accepts either `(dec: SpatialComplex, X)` or a `.pbx` file path / HTTP(S) URL / `PbxReader` as the first argument.
     n_probes has no effect: it is accepted because older versions, which drew random probes, had it.
     """
+    from .solver import use_threads
+    with use_threads(n_threads):
+        return _find_svgs_impl(
+            dec, X=X, gene_names=gene_names, state_basis=state_basis,
+            edge_integrity=edge_integrity, n_probes=n_probes,
+            batch_genes=batch_genes, seed=seed, _allow_count_model=_allow_count_model,
+        )
+
+
+def _find_svgs_impl(
+    dec: SpatialComplex | str | os.PathLike,
+    X: np.ndarray | sp.spmatrix | None = None,
+    gene_names: list[str] | np.ndarray | None = None,
+    state_basis: np.ndarray | None = None,
+    edge_integrity: np.ndarray | None = None,
+    n_probes: int = 192,
+    batch_genes: int | None = None,
+    seed: int = 0,
+    _allow_count_model: bool = True,
+) -> SVGResult:
     from ._pbx import is_pbx_source, load_pbx
 
     if is_pbx_source(dec):

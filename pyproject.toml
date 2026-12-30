@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solstice-spatial"
-version = "0.24.0"
+version = "0.25.0"
 description = "Unified zero-tuning spatial operator framework for tissue domains, calibrated spatially variable genes, and physics-informed causal cell-cell communication"
 readme = "README.md"
 license = "MIT"
@@ -30,6 +30,9 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[project.scripts]
+solstice = "solstice.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/openevidence/solstice"

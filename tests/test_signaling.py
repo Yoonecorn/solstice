@@ -690,8 +690,10 @@ def test_what_cannot_be_answered_is_not():
         bad[3, 100] = np.nan
         with pytest.raises(ValueError):
             find_signaling(dec, make(bad), kind, [(0, 20)])
+    skipped = find_signaling(dec, X, kind, [("no such gene", "g0")], gene_names=[f"g{i}" for i in range(X.shape[1])])
+    assert len(skipped.table) == 0 and skipped.n_skipped_pairs == 1
     with pytest.raises(KeyError, match="no such gene"):
-        find_signaling(dec, X, kind, [("no such gene", "g0")], gene_names=[f"g{i}" for i in range(X.shape[1])])
+        find_signaling(dec, X, kind, [("no such gene", "g0")], gene_names=[f"g{i}" for i in range(X.shape[1])], skip_missing=False)
     with pytest.raises(KeyError, match="2 genes are named"):
         find_signaling(dec, X, kind, [("g1", "g0")], gene_names=["g0", "g1", "g1", *(f"g{i}" for i in range(3, X.shape[1]))])
     for beyond in (X.shape[1], -1):

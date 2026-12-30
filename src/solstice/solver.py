@@ -7,13 +7,12 @@ spatial order, and blocks of columns are shared out over the cores.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 import threading
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache, wraps
-
-import joblib
 import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
@@ -28,15 +27,56 @@ except ImportError:
 
 ROUNDS = 300
 _inside = threading.local()
+_thread_cap = threading.local()
 _blas_lock = threading.Lock()
 _blas_depth = 0
 _blas_ctx = None
 
 
+def _available_cores() -> int:
+    """Cores permitted to this process by OS affinity (Slurm/cgroups-aware on Linux)."""
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = len(os.sched_getaffinity(0))
+            if aff > 0:
+                return aff
+        except OSError:
+            pass
+    return max(1, os.cpu_count() or 1)
+
+
+@contextmanager
+def use_threads(n_threads: int | None):
+    """Temporarily cap SOLSTICE worker threads on the calling thread."""
+    if n_threads is None:
+        yield
+        return
+    cap = int(n_threads)
+    if cap < 1:
+        raise ValueError(f"n_threads must be >= 1, got {n_threads!r}")
+    prev = getattr(_thread_cap, "limit", None)
+    _thread_cap.limit = cap if prev is None else min(prev, cap)
+    try:
+        yield
+    finally:
+        if prev is None:
+            delattr(_thread_cap, "limit")
+        else:
+            _thread_cap.limit = prev
+
+
 def cores() -> int:
-    """Processor cores this process may use."""
-    asked = os.environ.get("OMP_NUM_THREADS", "")
-    return max(1, min(joblib.cpu_count(), int(asked) if asked.isdigit() and int(asked) > 0 else 10 ** 6))
+    """Processor cores this process may use (respecting n_threads, SOLSTICE_NUM_THREADS, OMP_NUM_THREADS, and sched_getaffinity)."""
+    avail = _available_cores()
+    for env_key in ("SOLSTICE_NUM_THREADS", "OMP_NUM_THREADS"):
+        asked = os.environ.get(env_key, "").strip()
+        if asked.isdigit() and int(asked) > 0:
+            avail = min(avail, int(asked))
+            break
+    cap = getattr(_thread_cap, "limit", None)
+    if cap is not None:
+        avail = min(avail, cap)
+    return max(1, avail)
 
 
 @lru_cache(maxsize=1)

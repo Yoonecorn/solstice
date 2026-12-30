@@ -526,7 +526,8 @@ def _site_scales(coords: np.ndarray):
         # Order statistics only; no dense n-by-n distance matrix. The first
         # result is the point itself. 2d is the size of the axial stencil.
         ranks = (2, min(2 * dim + 1, n))
-        d = cKDTree(c).query(c, k=ranks, workers=-1)[0]
+        from .solver import cores
+        d = cKDTree(c).query(c, k=ranks, workers=cores())[0]
         h0 = max(float(np.median(d[:, 0])), 1e-12)
         r_char = max(float(np.percentile(d[:, 1], 95)), h0)
     else:

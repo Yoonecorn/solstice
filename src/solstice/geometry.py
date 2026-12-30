@@ -25,7 +25,7 @@ import scipy.sparse as sp
 from scipy.fft import fftfreq, rfftfreq, rfftn
 from scipy.spatial import Delaunay, cKDTree
 from .canonical import canonical_cell_order, _site_scales
-from .solver import Smoother, to_card, torch
+from .solver import Smoother, cores, to_card, torch, use_threads
 
 
 def resolve_device(device: str = "auto") -> str:
@@ -103,11 +103,11 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     elen = np.linalg.norm(coords2d[edges[:, 1]] - coords2d[edges[:, 0]], axis=1)
     tree = cKDTree(coords2d)
     mid = 0.5 * (coords2d[edges[:, 0]] + coords2d[edges[:, 1]])
-    dm, _ = tree.query(mid, k=1, workers=-1)
+    dm, _ = tree.query(mid, k=1, workers=cores())
 
     # Local adaptive endpoint scale: preserves global void/lumen pruning across dense walls (min endpoint scale)
     # while keeping diffuse subpopulations (<5% of cells) fully connected at their own local spacing.
-    d_nn1, _ = tree.query(coords2d, k=(2,), workers=-1)
+    d_nn1, _ = tree.query(coords2d, k=(2,), workers=cores())
     h_loc = d_nn1.ravel()
     void_cut_glob = max(1.5 * r_char, 2.2 * h0)
     h_min_e = np.minimum(h_loc[edges[:, 0]], h_loc[edges[:, 1]])
@@ -228,9 +228,9 @@ def _serial_section_dec_3d(coords3d: np.ndarray, uniq_z: np.ndarray, z_inv: np.n
         xy_a, xy_b = slice_xy[s_i], slice_xy[s_i + 1]
         dz_gap = float(dzs[s_i])
         tree_b = cKDTree(xy_b)
-        d_ab, nn_b = tree_b.query(xy_a, k=1, workers=-1)
+        d_ab, nn_b = tree_b.query(xy_a, k=1, workers=cores())
         tree_a = cKDTree(xy_a)
-        d_ba, nn_a = tree_a.query(xy_b, k=1, workers=-1)
+        d_ba, nn_a = tree_a.query(xy_b, k=1, workers=cores())
 
         ok_ab = d_ab <= xy_cut
         ok_ba = d_ba <= xy_cut
@@ -334,8 +334,8 @@ def _delaunay_3d_in_order(coords3d: np.ndarray, h0: float, r_char: float):
 
     tree = cKDTree(coords3d)
     mid = 0.5 * (coords3d[edges[:, 0]] + coords3d[edges[:, 1]])
-    dm, _ = tree.query(mid, k=1, workers=-1)
-    d_nn1, _ = tree.query(coords3d, k=(2,), workers=-1)
+    dm, _ = tree.query(mid, k=1, workers=cores())
+    d_nn1, _ = tree.query(coords3d, k=(2,), workers=cores())
     h_loc = d_nn1.ravel()
     void_cut_glob = max(1.5 * r_char, 2.2 * h0)
     h_min_e = np.minimum(h_loc[edges[:, 0]], h_loc[edges[:, 1]])
@@ -523,7 +523,7 @@ def _knn_in_order(coords: np.ndarray, h0: float, r_char: float, device: str):
             return edges, elen, star0, star1, area, perim
 
     tree = cKDTree(coords)
-    dists, idxs = tree.query(coords, k=min(k_nbr + 1, N), workers=-1)
+    dists, idxs = tree.query(coords, k=min(k_nbr + 1, N), workers=cores())
     src = np.repeat(np.arange(N, dtype=np.int64), dists.shape[1] - 1)
     dst = idxs[:, 1:].ravel().astype(np.int64)
     d = dists[:, 1:].ravel().astype(np.float64)
@@ -555,7 +555,7 @@ def _build_single_sample_geometry(raw_c: np.ndarray, device: str, operator: str,
             # Per-slice xy r_char on first slice
             s0_xy = raw_c[z_inv == 0, :2]
             tree0 = cKDTree(s0_xy)
-            dk0, _ = tree0.query(s0_xy, k=min(5, len(s0_xy)), workers=-1)
+            dk0, _ = tree0.query(s0_xy, k=min(5, len(s0_xy)), workers=cores())
             r_char_xy = float(np.percentile(dk0[:, -1], 95))
             edges, elen, star0, star1, vol, surf = _serial_section_dec_3d(
                 raw_c, uniq_z, z_inv, dzs, h0, r_char_xy
@@ -710,6 +710,19 @@ class SpatialComplex:
     """Unified native 2D, 3D, serial-section 3D, and multi-sample DEC spatial operator with AMG-PCG."""
 
     def __init__(
+        self,
+        coords: np.ndarray,
+        device: str = "auto",
+        operator: str = "auto",
+        samples: np.ndarray | None = None,
+        seed: int = 0,
+        n_threads: int | None = None,
+    ):
+        self.n_threads = n_threads
+        with use_threads(n_threads):
+            self._init_impl(coords, device=device, operator=operator, samples=samples, seed=seed)
+
+    def _init_impl(
         self,
         coords: np.ndarray,
         device: str = "auto",

@@ -42,11 +42,13 @@ from scipy.spatial import cKDTree
 from scipy.stats import binom, chi2, norm
 from scipy.stats import t as student
 
+import re
 from .canonical import bh_fdr, canonical_cell_order, in_one_order
 from .domains import _block_krylov_svd
+from ._lr_resources import get_lr_resource
 from ._pbx import is_pbx_source, load_pbx
 from .geometry import SpatialComplex
-from .solver import blocks_of, cores, share_out
+from .solver import blocks_of, cores, share_out, use_threads
 
 REACHES = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)                                           # steps from cell to cell by which a ligand may spread
 AROUND = (1, 4, 16)                                                                         # steps from cell to cell to a cell's surroundings
@@ -64,9 +66,11 @@ SHADES = 16                                                                     
 
 @dataclass
 class CCCResult:
-    """table: one row for every pair. responses: for every pair the genes that respond most, or the targets that were given."""
+    """table: one row for every pair. responses: top responding genes. by_cell_type: directed sender x receiver breakdown."""
     table: pd.DataFrame
     responses: pd.DataFrame | None = None
+    by_cell_type: pd.DataFrame | None = None
+    n_skipped_pairs: int = 0
 
 
 def _per(a, b: np.ndarray) -> np.ndarray:
@@ -1064,32 +1068,81 @@ def _strays(squares: np.ndarray, taken: np.ndarray) -> tuple[np.ndarray, np.ndar
 # ---------------------------------------------------------------- pairs
 
 
-def _parsed(lr_pairs: list, names: np.ndarray) -> list[tuple[int, int, list[int] | None, str]]:
+_COMPLEX_SPLIT = re.compile(r"[_+:&]")
+
+
+def _parsed(
+    lr_pairs: list,
+    names: np.ndarray,
+    skip_missing: bool = True,
+) -> tuple[list[tuple[tuple[int, ...], tuple[int, ...], list[int] | None, str, str, str]], int]:
+    """Parse single-gene and heteromeric complex ('A_B', 'A+B', 'A:B', 'A&B') L-R pairs, skipping absent genes when skip_missing=True."""
     at: dict[str, list[int]] = {}
     for i, g in enumerate(names):
         at.setdefault(str(g), []).append(i)
 
-    def index(v) -> int:
+    def resolve_one(v) -> int | None:
         if isinstance(v, (int, np.integer)):
             if not 0 <= v < len(names):
                 raise IndexError(f"there is no gene {v}: X has {len(names)} genes")
             return int(v)
         of = at.get(str(v), [])
-        if len(of) != 1:
-            raise KeyError(f"{len(of) or 'no'} gene{'s are' if of else ' is'} named {v!r}")
+        if len(of) > 1:
+            raise KeyError(f"{len(of)} genes are named {v!r}")
+        if not of:
+            if skip_missing:
+                return None
+            raise KeyError(f"no gene is named {v!r}")
         return of[0]
 
-    out = []
+    def resolve_entity(v) -> tuple[tuple[int, ...] | None, str]:
+        if isinstance(v, (int, np.integer)):
+            idx = resolve_one(v)
+            return (idx,), str(names[idx])
+        if isinstance(v, (list, tuple)):
+            parts = [resolve_one(p) for p in v]
+            if not parts or any(p is None for p in parts):
+                return None, "_".join(map(str, v))
+            return tuple(dict.fromkeys(parts)), "_".join(str(names[p]) for p in dict.fromkeys(parts))
+        s = str(v)
+        # Always check literal symbol first so real gene names with underscores are never mis-split.
+        if s in at:
+            idx = resolve_one(s)
+            return (idx,), s
+        if _COMPLEX_SPLIT.search(s):
+            sub_names = [tok for tok in _COMPLEX_SPLIT.split(s) if tok]
+            if len(sub_names) >= 2:
+                parts = [resolve_one(tok) for tok in sub_names]
+                if any(p is None for p in parts):
+                    return None, s
+                uniq = tuple(dict.fromkeys(parts))
+                return uniq, s
+        idx = resolve_one(s)
+        return (None, s) if idx is None else ((idx,), s)
+
+    out, n_skipped = [], 0
     for item in lr_pairs:
         if isinstance(item, dict):
             item = (item["L"], item["R"], item.get("targets"), item.get("label"))
-        l, r, targets = index(item[0]), index(item[1]), item[2] if len(item) > 2 else None
+        l_idx, l_name = resolve_entity(item[0])
+        r_idx, r_name = resolve_entity(item[1])
+        if l_idx is None or r_idx is None:
+            n_skipped += 1
+            continue
+        targets = item[2] if len(item) > 2 else None
         if targets is not None:
-            targets = list(dict.fromkeys(index(t) for t in ([targets] if np.isscalar(targets) else targets)))
-            if not targets:
-                raise ValueError(f"no target is named for {names[l]}->{names[r]}: leave targets out to ask every gene")
-        out.append((l, r, targets, item[3] if len(item) > 3 and item[3] is not None else f"{names[l]}->{names[r]}"))
-    return out
+            raw_t = [targets] if np.isscalar(targets) else list(targets)
+            if not raw_t:
+                raise ValueError(f"no target is named for {l_name}->{r_name}: leave targets out to ask every gene")
+            t_resolved = [resolve_one(t) for t in raw_t]
+            t_present = list(dict.fromkeys(t for t in t_resolved if t is not None))
+            if not t_present:
+                n_skipped += 1
+                continue
+            targets = t_present
+        label = item[3] if len(item) > 3 and item[3] is not None else f"{l_name}->{r_name}"
+        out.append((l_idx, r_idx, targets, label, l_name, r_name))
+    return out, n_skipped
 
 
 def _peak(fit: np.ndarray, lengths: np.ndarray) -> float:
@@ -1103,14 +1156,143 @@ def _peak(fit: np.ndarray, lengths: np.ndarray) -> float:
     return float(np.exp((x[q - 1] + x[q]) / 2.0 + rise / max(rise - fall, 1e-300) * (x[q + 1] - x[q - 1]) / 2.0))
 
 
+def _by_cell_type_table(
+    dec: SpatialComplex,
+    X_pos: sp.csc_matrix,
+    place: np.ndarray,
+    pairs: list,
+    groups: np.ndarray,
+) -> pd.DataFrame:
+    """Directed sender x receiver contact interaction breakdown conditioned on the fixed spatial contact graph G0."""
+    ct_cols = ["source", "target", "pair", "ligand", "receptor", "score", "p_val", "q_val"]
+    g_arr = np.asarray(groups, dtype=str)
+    uniq = np.unique(g_arr)
+    if len(uniq) < 2 or not pairs or dec.G0.nnz == 0 or dec.N < 3:
+        return pd.DataFrame(columns=ct_cols)
+    N = dec.N
+    G0 = dec.G0.tocsr().copy()
+    G0.setdiag(0.0)
+    G0.eliminate_zeros()
+    if G0.nnz == 0:
+        return pd.DataFrame(columns=ct_cols)
+    G0_T = G0.T.tocsr()
+    G0_sq = G0.multiply(G0).tocsr()
+    G0_sym = G0.multiply(G0_T).tocsr()
+    K = len(uniq)
+    grp_idx = [np.flatnonzero(g_arr == u) for u in uniq]
+    masks = [(g_arr == u).astype(np.float64) for u in uniq]
+
+    # Precompute fixed spatial-contact geometry invariants for every (ua -> ub) interface once in O(K * nnz(G0)).
+    # For A_ab = diag(I_ub) @ G0 @ diag(I_ua): w_in = A_ab @ 1, w_out = A_ab^T @ 1, W_tot = 1^T A_ab 1.
+    w_in_all = [np.asarray(G0 @ m).ravel() for m in masks]
+    w_out_all = [np.asarray(G0_T @ m).ravel() for m in masks]
+    frob_all = [np.asarray(G0_sq @ m).ravel() for m in masks]
+    sym_all = [np.asarray(G0_sym @ m).ravel() for m in masks]
+    geom: dict[tuple[int, int], tuple[float, float, float, float, float, float]] = {}
+    for ia in range(K):
+        idx_a = grp_idx[ia]
+        wi_a = w_in_all[ia]
+        fr_a = frob_all[ia]
+        for ib in range(K):
+            idx_b = grp_idx[ib]
+            w_in = wi_a[idx_b]
+            W_tot = float(np.sum(w_in))
+            if W_tot <= 1e-300:
+                geom[(ia, ib)] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                continue
+            w_out = w_out_all[ib][idx_a]
+            s2_in = float(np.dot(w_in, w_in))
+            s2_out = float(np.dot(w_out, w_out))
+            frob2 = float(np.sum(fr_a[idx_b]))
+            if ia == ib:
+                s2_sum = float(np.sum((w_in + w_out) ** 2))
+                tr_a2 = float(np.sum(sym_all[ia][idx_a]))
+            else:
+                s2_sum = s2_in + s2_out
+                tr_a2 = 0.0
+            geom[(ia, ib)] = (W_tot, s2_in, s2_out, frob2, s2_sum, tr_a2)
+
+    vec_cache: dict[tuple[int, ...], tuple[np.ndarray, float, float, bool]] = {}
+
+    def pos_vec(idx_tup: tuple[int, ...]) -> tuple[np.ndarray, float, float, bool]:
+        if idx_tup in vec_cache:
+            return vec_cache[idx_tup]
+        if len(idx_tup) == 1:
+            v = np.maximum(X_pos[:, int(place[idx_tup[0]])].toarray().ravel(), 0.0)
+        else:
+            prod_v = np.ones(N, dtype=np.float64)
+            for g_i in idx_tup:
+                prod_v *= np.maximum(X_pos[:, int(place[g_i])].toarray().ravel(), 0.0)
+            v = np.power(prod_v, 1.0 / len(idx_tup))
+        mu = float(np.mean(v))
+        dv = v - mu
+        s2 = float(np.dot(dv, dv)) / float(N - 1)
+        # Scale-free variation guard: constant or numerically flat genes carry zero expression signal.
+        varied = (s2 > 1e-12 * mu * mu) and (s2 > 1e-300)
+        out = (v, mu, s2, varied)
+        vec_cache[idx_tup] = out
+        return out
+
+    rows = []
+    l_diff_cache: dict[tuple[int, ...], list[np.ndarray]] = {}
+    for l_idx, r_idx, _, label, l_name, r_name in pairs:
+        lv, mu_l, s2_l, var_l = pos_vec(l_idx)
+        rv, mu_r, s2_r, var_r = pos_vec(r_idx)
+        if l_idx not in l_diff_cache:
+            l_diff_cache[l_idx] = [np.asarray(G0 @ (masks[ia] * lv)).ravel() for ia in range(K)]
+        homotypic = (l_idx == r_idx)
+        for ia, ua in enumerate(uniq):
+            ea = l_diff_cache[l_idx][ia]
+            for ib, ub in enumerate(uniq):
+                W_tot, s2_in, s2_out, frob2, s2_sum, tr_a2 = geom[(ia, ib)]
+                if W_tot <= 1e-300:
+                    rows.append((str(ua), str(ub), label, l_name, r_name, 0.0, 1.0, np.nan))
+                    continue
+                idx_b = grp_idx[ib]
+                T_obs = float(np.dot(rv[idx_b], ea[idx_b]))
+                score = T_obs / W_tot
+                if not (var_l and var_r) or score <= 0.0:
+                    pval = 1.0
+                else:
+                    # Exact permutation-null expectation and variance of T = r^T A_ab l holding (G0, g_arr) fixed:
+                    # P = I - (1/N) 11^T; tr(P A P A^T) = ||A||_F^2 - (||w_in||^2 + ||w_out||^2)/N + W_tot^2/N^2.
+                    frob_c = max(frob2 - (s2_in + s2_out) / float(N) + (W_tot * W_tot) / float(N * N), 0.0)
+                    if homotypic:
+                        e_T = mu_r * mu_r * W_tot - (s2_r / float(N)) * W_tot
+                        v_lin = (mu_r * mu_r) * s2_r * max(s2_sum - 4.0 * (W_tot * W_tot) / float(N), 0.0)
+                        tr_c = tr_a2 - 2.0 * float(np.dot(w_in_all[ia][idx_b], w_out_all[ib][idx_b])) / float(N) if ia == ib else -2.0 * 0.0
+                        v_int = (s2_r * s2_r) * max(frob_c + max(tr_c + (W_tot * W_tot) / float(N * N), 0.0), 0.0)
+                        var_T = v_lin + v_int
+                    else:
+                        e_T = mu_r * mu_l * W_tot
+                        v_r = (mu_l * mu_l) * s2_r * max(s2_in - (W_tot * W_tot) / float(N), 0.0)
+                        v_l = (mu_r * mu_r) * s2_l * max(s2_out - (W_tot * W_tot) / float(N), 0.0)
+                        v_int = s2_r * s2_l * frob_c
+                        var_T = v_r + v_l + v_int
+                    if var_T > 1e-300:
+                        pval = float(norm.sf((T_obs - e_T) / np.sqrt(var_T)))
+                    else:
+                        pval = 1.0
+                rows.append((str(ua), str(ub), label, l_name, r_name, score, pval, np.nan))
+    df = pd.DataFrame(rows, columns=ct_cols)
+    if len(df):
+        df["q_val"] = bh_fdr(df["p_val"].to_numpy(dtype=np.float64))
+    return df
+
+
 def find_signaling(
     dec: SpatialComplex | str | os.PathLike,
     X: np.ndarray | sp.spmatrix | None = None,
     domains: np.ndarray | None = None,
-    lr_pairs: list | None = None,
+    lr_pairs: list | str | None = None,
     gene_names: list[str] | np.ndarray | None = None,
     samples: np.ndarray | None = None,
     device: str = "cpu",
+    *,
+    resource: str | None = None,
+    skip_missing: bool = True,
+    cell_types: np.ndarray | None = None,
+    n_threads: int | None = None,
 ) -> CCCResult:
     """
     For every (ligand, receptor) or (ligand, receptor, targets) the evidence that cells which bear more of the receptor respond more to the ligand made around them. X: cells x
@@ -1122,6 +1304,26 @@ def find_signaling(
         spread_p_val, spread_q_val: given targets vary more (or less) from cell to cell with receptor x ligand around, as where cells switch, some the one way and some the other,
         coloc_p_val, coloc_q_val: more of the ligand is made around cells that bear more of the receptor.
     """
+    with use_threads(n_threads):
+        return _find_signaling_impl(
+            dec, X=X, domains=domains, lr_pairs=lr_pairs, gene_names=gene_names,
+            samples=samples, device=device, resource=resource,
+            skip_missing=skip_missing, cell_types=cell_types,
+        )
+
+
+def _find_signaling_impl(
+    dec: SpatialComplex | str | os.PathLike,
+    X: np.ndarray | sp.spmatrix | None = None,
+    domains: np.ndarray | None = None,
+    lr_pairs: list | str | None = None,
+    gene_names: list[str] | np.ndarray | None = None,
+    samples: np.ndarray | None = None,
+    device: str = "cpu",
+    resource: str | None = None,
+    skip_missing: bool = True,
+    cell_types: np.ndarray | None = None,
+) -> CCCResult:
     from_pbx = is_pbx_source(dec)
     if from_pbx:
         X_p, coords_p, samp_p, gnames_p = load_pbx(dec)
@@ -1146,26 +1348,39 @@ def find_signaling(
         raise ValueError(f"X has {N} rows but SpatialComplex has {dec.N} cells.")
     if np.shape(domains) != (N,):
         raise ValueError(f"domains must name one domain for each of {N} cells, not be of shape {np.shape(domains)}.")
+    if cell_types is not None and np.shape(cell_types) != (N,):
+        raise ValueError(f"cell_types must name one label for each of {N} cells, not be of shape {np.shape(cell_types)}.")
     names = np.arange(G) if gene_names is None else np.asarray(gene_names)
     if len(names) != G:
         raise ValueError(f"gene_names names {len(names)} genes, but X has {G}.")
-    pairs = _parsed(lr_pairs or [], names)
+    if isinstance(lr_pairs, str):
+        lr_list = get_lr_resource(lr_pairs)
+    elif lr_pairs is None and resource is not None:
+        lr_list = get_lr_resource(resource)
+    else:
+        lr_list = list(lr_pairs or [])
+        if resource is not None:
+            lr_list = lr_list + get_lr_resource(resource)
+    pairs, n_skipped = _parsed(lr_list, names, skip_missing=skip_missing)
     columns = ["pair", "ligand", "receptor", "p_val", "q_val", "t_stat", "effect_r", "length_scale", *(f"{kind}_{v}_val" for kind in ("ligand", "spread", "coloc") for v in "pq")]
+    ct_cols = ["source", "target", "pair", "ligand", "receptor", "score", "p_val", "q_val"]
     if not pairs:
-        return CCCResult(pd.DataFrame(columns=columns))
+        return CCCResult(pd.DataFrame(columns=columns), pd.DataFrame(), pd.DataFrame(columns=ct_cols), n_skipped_pairs=n_skipped)
     per_size = lambda X: _per(1.0, np.sqrt(np.asarray((X.astype(np.float64).power(2) if sp.issparse(X) else np.square(X, dtype=np.float64)).sum(axis=0)).ravel()))
     holds, dec = np.asarray(X @ per_size(X)).ravel(), copy(dec)                             # sections, and cells at one place, by what they hold, in whatever units and of whatever name
     dec.sample_codes = np.argsort(np.argsort(np.bincount(dec.sample_codes, holds)))[dec.sample_codes]
     order = canonical_cell_order(dec.place, dec.sample_codes, tie_key=holds)
-    X = sp.csc_matrix(in_one_order(X, order, np.arange(G), np.float64)[0])
-    X.eliminate_zeros()
-    if not np.isfinite(X.data.sum()):
+    X_ord = sp.csc_matrix(in_one_order(X, order, np.arange(G), np.float64)[0])
+    X_ord.eliminate_zeros()
+    if not np.isfinite(X_ord.data.sum()):
         raise ValueError("X holds values that are not finite.")
-    X, genes = in_one_order(X @ sp.diags(per_size(X)), None)                                 # whatever order and units cells and genes come in, the result is the same
+    X, genes = in_one_order(X_ord @ sp.diags(per_size(X_ord)), None)                         # whatever order and units cells and genes come in, the result is the same
     dec, place, X = dec.taken_in(order), np.argsort(genes), sp.csc_matrix(X)
+    X_pos = sp.csc_matrix(X_ord[:, genes])
+    del X_ord
     cells = _Cells(dec, X, pd.factorize(np.asarray(domains)[order])[0] + 1)
     waves, far_apart = _Waves(dec.place, float(np.median(dec.own_h0)), dec.sample_codes, cells.whole, cells.left), _Apart(dec.place, dec.sample_codes)
-    judges, every = _Judges(cells, waves), _Genes(cells) if any(t is None for _, _, t, _ in pairs) else None
+    judges, every = _Judges(cells, waves), _Genes(cells) if any(t is None for _, _, t, *_ in pairs) else None
     square = np.sum(dec.place**2, axis=1)                                                   # a ligand that diffuses, and is lost over a length, comes from as far
     steps = [float(np.mean(a[:, -1] - 2.0 * np.sum(a[:, :-1] * dec.place, axis=1) + square)) for a in cells.around(np.column_stack([dec.place, square]), REACHES)]
     lengths = dec.unit * np.sqrt(np.maximum(steps, 1e-300) / (2.0 * dec.ndim))
@@ -1283,21 +1498,46 @@ def find_signaling(
     judges.rehearse(rehearsal, max(4, 2**22 // N))
     del rehearsal                                                                           # and with it its trees
 
-    def of_ligand(l: int) -> list[tuple[int, dict, pd.DataFrame]]:
-        ligand = of_one_size([place[l]])
-        near = near_of(ligand)
-        return [(i, *of_pair(ligand, near, *pairs[i])) for i in range(len(pairs)) if pairs[i][0] == l]
+    def of_entity(idx_tup: tuple[int, ...]) -> np.ndarray:
+        if len(idx_tup) == 1:
+            return of_one_size([int(place[idx_tup[0]])])
+        # Exact geometric mean of subunit expression for heteromeric complexes (CellChat / LIANA+ / CellPhoneDB).
+        prod_v = np.ones(N, dtype=np.float64)
+        for g_i in idx_tup:
+            prod_v *= np.maximum(X_pos[:, int(place[g_i])].toarray().ravel(), 0.0)
+        geom = np.power(prod_v, 1.0 / len(idx_tup))
+        mu_g = float(np.mean(geom))
+        centered = geom - mu_g
+        rms = float(np.sqrt(np.mean(centered * centered)))
+        return (centered / rms if (rms > 1e-6 * abs(mu_g) and rms > 1e-300) else np.zeros(N, dtype=np.float64))[:, None]
 
-    def of_pair(ligand: np.ndarray, near: np.ndarray, l: int, r: int, targets: list[int] | None, label: str) -> tuple[dict, pd.DataFrame]:
+    def of_ligand(l_tup: tuple[int, ...]) -> list[tuple[int, dict, pd.DataFrame]]:
+        ligand = of_entity(l_tup)
+        near = near_of(ligand)
+        return [(i, *of_pair(ligand, near, *pairs[i])) for i in range(len(pairs)) if pairs[i][0] == l_tup]
+
+    def of_pair(
+        ligand: np.ndarray,
+        near: np.ndarray,
+        l_tup: tuple[int, ...],
+        r_tup: tuple[int, ...],
+        targets: list[int] | None,
+        label: str,
+        l_name: str,
+        r_name: str,
+    ) -> tuple[dict, pd.DataFrame]:
         targets = None if targets is None else [int(place[t]) for t in targets]
-        receptor, asked = of_one_size([place[r]]), sorted({int(place[l]), int(place[r]), *(targets or [])})
-        row = dict(pair=label, ligand=names[l], receptor=names[r], coloc_p_val=np.nan)
+        l_places = [int(place[g_i]) for g_i in l_tup]
+        r_places = [int(place[g_i]) for g_i in r_tup]
+        receptor = of_entity(r_tup)
+        asked = sorted({*l_places, *r_places, *(targets or [])})
+        row = dict(pair=label, ligand=names[l_tup[0]] if len(l_tup) == 1 else l_name, receptor=names[r_tup[0]] if len(r_tup) == 1 else r_name, coloc_p_val=np.nan)
         exposed = lambda without, given, *more: closed(ligand, receptor, near, cells.alike(without), given, *more)
-        beside = _Exposure(waves, receptor) if l != r else None
+        beside = _Exposure(waves, receptor) if set(l_places).isdisjoint(r_places) else None
         if targets is None:
             whatever, through = of_any(exposed(asked, np.zeros((N, 0)), False, beside)[:2], exposed, asked)
         else:
-            Y = of_one_size(targets) * ~np.isin(targets, [int(place[l]), int(place[r])])      # what is held equal does not respond
+            Y = of_one_size(targets) * ~np.isin(targets, l_places + r_places)                 # what is held equal does not respond
             whatever, through = [of_given(E, law, targets) for law, E in zip(judges.laws, exposed(asked, np.column_stack([np.mean(Y, axis=1), Y]), True, beside)[:2])]
         if beside is not None:
             p, least, t, _ = beside.chance(judges.laws[0])
@@ -1314,4 +1554,6 @@ def find_signaling(
     for kind in ("", "ligand_", "spread_", "coloc_"):
         asked = table[f"{kind}p_val"].notna()
         table.loc[asked, f"{kind}q_val"] = bh_fdr(table.loc[asked, f"{kind}p_val"].to_numpy())
-    return CCCResult(table[columns], pd.concat([r for _, _, r in done], ignore_index=True))
+    groups_ord = np.asarray(cell_types if cell_types is not None else domains)[order]
+    by_ct = _by_cell_type_table(dec, X_pos, place, pairs, groups_ord)
+    return CCCResult(table[columns], pd.concat([r for _, _, r in done], ignore_index=True), by_cell_type=by_ct, n_skipped_pairs=n_skipped)

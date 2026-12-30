@@ -72,14 +72,15 @@ template <class Work> void parallel(int count, int threads, int passes, const Wo
 }
 
 // A row pointer for each gene band, including the right endpoint.
-static void offsets(int n, int nb, const int* edge, const int* ptr, const int* j, int* cut, int threads) {
+template <class Ptr, class Idx>
+static void offsets(int n, int nb, const int* edge, const Ptr* ptr, const Idx* j, Ptr* cut, int threads) {
     parallel(n, threads, 1, [&](int lo, int hi, int) {
         for (int i = lo; i < hi; ++i) {
-            int a = ptr[i], b = ptr[i + 1];
+            Ptr a = ptr[i], b = ptr[i + 1];
             for (int p = 0; p < nb; ++p) {
                 cut[(size_t)p * n + i] = a;
                 if (p + 1 < nb)
-                    a = std::lower_bound(j + a, j + b, edge[p + 1]) - j;
+                    a = static_cast<Ptr>(std::lower_bound(j + a, j + b, static_cast<Idx>(edge[p + 1])) - j);
             }
             cut[(size_t)nb * n + i] = b;
         }
@@ -93,24 +94,26 @@ static inline void plus(double* y, const double* x, double a, int d) {
 }
 
 // Every row is summed across bands in the sorted order of the original row.
-template <int D>
-static inline void action(const int* col, const double* v, int a, int b, const double* X, double* out) {
+template <int D, class Ptr, class Idx>
+static inline void action(const Idx* col, const double* v, Ptr a, Ptr b, const double* X, double* out) {
     double sum[D];
     for (int k = 0; k < D; ++k)
         sum[k] = out[k];
-    for (int p = a; p < b; ++p)
+    for (Ptr p = a; p < b; ++p)
         plus(sum, X + (size_t)D * col[p], v[p], D);
     for (int k = 0; k < D; ++k)
         out[k] = sum[k];
 }
 
-static void forward(int n, int nb, int m, int d, const int* cut, const int* col, const double* v, const int* rows,
+template <class Ptr, class Idx>
+static void forward(int n, int nb, int m, int d, const Ptr* cut, const Idx* col, const double* v, const int* rows,
                     const double* B, double* Y, int threads) {
     parallel(m, threads, 1, [&](int lo, int hi, int) {
         for (int t = 0; t < nb; ++t) {
-            const int* at = cut + (size_t)t * n;
+            const Ptr* at = cut + (size_t)t * n;
             for (int i = lo; i < hi; ++i) {
-                int row = rows[i], a = at[row], b = at[(size_t)row + n];
+                int row = rows[i];
+                Ptr a = at[row], b = at[(size_t)row + n];
                 if (a == b)
                     continue;
                 double* out = Y + (size_t)i * d;
@@ -128,7 +131,7 @@ static void forward(int n, int nb, int m, int d, const int* cut, const int* col,
                     action<1>(col, v, a, b, B, out);
                     break;
                 default:
-                    for (int p = a; p < b; ++p)
+                    for (Ptr p = a; p < b; ++p)
                         plus(out, B + (size_t)d * col[p], v[p], d);
                 }
             }
@@ -137,31 +140,34 @@ static void forward(int n, int nb, int m, int d, const int* cut, const int* col,
 }
 
 // Each band owns its output rows; each target visits all input rows in order.
-static void adjoint(int n, int nb, int m, int d, const int* cut, const int* col, const double* v, const int* rows,
+template <class Ptr, class Idx>
+static void adjoint(int n, int nb, int m, int d, const Ptr* cut, const Idx* col, const double* v, const int* rows,
                     const double* B, double* Y, int threads) {
     parallel(nb, threads, 1, [&](int lo, int hi, int) {
         for (int t = lo; t < hi; ++t) {
-            const int* at = cut + (size_t)t * n;
+            const Ptr* at = cut + (size_t)t * n;
             for (int i = 0; i < m; ++i) {
-                int row = rows[i], a = at[row], b = at[(size_t)row + n];
+                int row = rows[i];
+                Ptr a = at[row], b = at[(size_t)row + n];
                 const double* x = B + (size_t)i * d;
-                for (int p = a; p < b; ++p)
+                for (Ptr p = a; p < b; ++p)
                     plus(Y + (size_t)d * col[p], x, v[p], d);
             }
         }
     });
 }
 
-static void columns(int n, const std::vector<int>& edge, int m, int lo, int hi, const int* cut, const int* col,
+template <class Ptr, class Idx>
+static void columns(int n, const std::vector<int>& edge, int m, int lo, int hi, const Ptr* cut, const Idx* col,
                     const double* v, const int* rows, double* Y) {
     const auto first = std::upper_bound(edge.begin(), edge.end(), lo) - edge.begin() - 1;
     const auto last = std::lower_bound(edge.begin(), edge.end(), hi) - edge.begin();
-    const int* at = cut + (size_t)first * n;
-    const int* end = cut + (size_t)last * n;
+    const Ptr* at = cut + (size_t)first * n;
+    const Ptr* end = cut + (size_t)last * n;
     for (int i = 0; i < m; ++i) {
-        int a = at[rows[i]], b = end[rows[i]];
-        const auto stop = std::lower_bound(col + a, col + b, hi);
-        const auto start = std::lower_bound(col + a, stop, lo);
+        Ptr a = at[rows[i]], b = end[rows[i]];
+        const auto stop = std::lower_bound(col + a, col + b, static_cast<Idx>(hi));
+        const auto start = std::lower_bound(col + a, stop, static_cast<Idx>(lo));
         double* y = Y + (size_t)i * (hi - lo);
         for (auto p = start; p < stop; ++p)
             y[*p - lo] = v[p - col];
@@ -169,10 +175,10 @@ static void columns(int n, const std::vector<int>& edge, int m, int lo, int hi, 
 }
 
 // The graph is immutable. Each pass consumes one whole buffer and writes the other.
-template <class Real, int D>
-static inline void rowwalk(int lo, int hi, const int* col, const Real* v, const Real* X, Real* out) {
+template <class Real, int D, class Ptr, class Idx>
+static inline void rowwalk(Ptr lo, Ptr hi, const Idx* col, const Real* v, const Real* X, Real* out) {
     Real reg[D] = {};
-    for (int p = lo; p < hi; ++p) {
+    for (Ptr p = lo; p < hi; ++p) {
         const Real* src = X + (size_t)D * col[p];
 #pragma omp simd
         for (int k = 0; k < D; ++k)
@@ -182,15 +188,15 @@ static inline void rowwalk(int lo, int hi, const int* col, const Real* v, const 
         out[k] = reg[k];
 }
 
-template <class Real>
-void walk(int n, int d, int times, const int* ptr, const int* j, const Real* v, const Real* A, Real* B, Real* C,
+template <class Real, class Ptr, class Idx>
+void walk(int n, int d, int times, const Ptr* ptr, const Idx* j, const Real* v, const Real* A, Real* B, Real* C,
           int team) {
     parallel(n, team, times, [&](int begin, int end, int round) {
         Real* dst = ((times - round) & 1) ? B : C;
         const Real* src = round == 0 ? A : (dst == B ? C : B);
         for (int i = begin; i < end; ++i) {
             Real* y = dst + (size_t)i * d;
-            int lo = ptr[i], hi = ptr[i + 1];
+            Ptr lo = ptr[i], hi = ptr[i + 1];
             switch (d) {
             case 1:
                 rowwalk<Real, 1>(lo, hi, j, v, src, y);
@@ -221,7 +227,7 @@ void walk(int n, int d, int times, const int* ptr, const int* j, const Real* v, 
                 break;
             default:
                 std::fill(y, y + d, (Real)0);
-                for (int p = lo; p < hi; ++p) {
+                for (Ptr p = lo; p < hi; ++p) {
                     const Real* x = src + (size_t)d * j[p];
 #pragma omp simd
                     for (int k = 0; k < d; ++k)
@@ -677,19 +683,19 @@ static void descend(int n, int k, const double* tree, int64_t* lab) {
 
 // For one row at a time, Y=G S and Z=(G G) S. Every output gene sees
 // the same products in row order as it would see with explicit sparse matrices.
-template <class T>
-static inline void rowsums(int lo, int hi, int g, const int* ptr, const int* col, const T* x, const int* p,
-                           const int* a, const double* u, const int* q, const int* b, const double* v, double* result) {
+template <class T, class PtrX, class IdxX, class PtrG, class IdxG, class PtrP, class IdxP>
+static inline void rowsums(int lo, int hi, int g, const PtrX* ptr, const IdxX* col, const T* x, const PtrG* p,
+                           const IdxG* a, const double* u, const PtrP* q, const IdxP* b, const double* v, double* result) {
     std::vector<double> y(g), z(g);
     std::vector<int> used(g), active(g, -1);
     double *s0 = result, *s1 = result + g, *s2 = result + 2 * (size_t)g, *s3 = result + 3 * (size_t)g;
     for (int i = lo; i < hi; i++) {
         int count = 0;
-        for (int h = p[i]; h < p[i + 1]; h++) {
-            int row = a[h];
+        for (PtrG h = p[i]; h < p[i + 1]; h++) {
+            int row = static_cast<int>(a[h]);
             double weight = u[h];
-            for (int j = ptr[row]; j < ptr[row + 1]; j++) {
-                int k = col[j];
+            for (PtrX j = ptr[row]; j < ptr[row + 1]; j++) {
+                int k = static_cast<int>(col[j]);
                 if (active[k] != i) {
                     active[k] = i;
                     used[count++] = k;
@@ -699,17 +705,17 @@ static inline void rowsums(int lo, int hi, int g, const int* ptr, const int* col
                 y[k] += weight * x[j];
             }
         }
-        for (int h = q[i - lo]; h < q[i + 1 - lo]; h++) {
-            int row = b[h];
+        for (PtrP h = q[i - lo]; h < q[i + 1 - lo]; h++) {
+            int row = static_cast<int>(b[h]);
             double weight = v[h];
-            for (int j = ptr[row]; j < ptr[row + 1]; j++) {
-                int k = col[j];
+            for (PtrX j = ptr[row]; j < ptr[row + 1]; j++) {
+                int k = static_cast<int>(col[j]);
                 if (active[k] == i)
                     z[k] += weight * x[j];
             }
         }
-        for (int j = ptr[i]; j < ptr[i + 1]; j++) {
-            int k = col[j];
+        for (PtrX j = ptr[i]; j < ptr[i + 1]; j++) {
+            int k = static_cast<int>(col[j]);
             double e = x[j];
             s0[k] += e * e;
             if (active[k] == i)
@@ -741,49 +747,66 @@ template <class T> int length(const Array<T>& x, int rank, int axis = 0) {
     return static_cast<int>(x.shape(axis));
 }
 
-void in_range(const Array<int>& rows, int n) {
+template <class T> int64_t length64(const Array<T>& x, int rank, int axis = 0) {
+    require(x.ndim() == rank, "unexpected number of array dimensions");
+    require(reinterpret_cast<uintptr_t>(x.data()) % alignof(T) == 0, "unaligned array");
+    return static_cast<int64_t>(x.shape(axis));
+}
+
+template <class Idx> void in_range(const Array<Idx>& rows, int n) {
     for (py::ssize_t i = 0; i < rows.size(); i++)
         require(0 <= rows.data()[i] && rows.data()[i] < n, "index outside its matrix");
 }
 
-template <class T> struct Rows {
-    Array<int> ptr, col;
+template <class T, class Ptr = int32_t, class Idx = int32_t> struct Rows {
+    Array<Ptr> ptr;
+    Array<Idx> col;
     Array<T> value;
     int n, g;
+    int64_t nnz;
 
     explicit Rows(const py::object& A, bool canonical = false)
-        : ptr(A.attr("indptr").cast<Array<int>>()), col(A.attr("indices").cast<Array<int>>()),
+        : ptr(A.attr("indptr").cast<Array<Ptr>>()), col(A.attr("indices").cast<Array<Idx>>()),
           value(A.attr("data").cast<Array<T>>()) {
         require(A.attr("format").cast<std::string>() == "csr", "expected a CSR");
         auto shape = A.attr("shape").cast<py::tuple>();
         n = shape[0].cast<int>();
         g = shape[1].cast<int>();
         require(n > 0 && g > 0 && length(ptr, 1) - 1 == n, "invalid row count");
-        const int nnz = length(value, 1);
+        nnz = length64(value, 1);
         const auto* p = ptr.data();
         const auto* c = col.data();
-        require(length(col, 1) == nnz && p[0] == 0 && p[n] == nnz, "invalid CSR storage");
+        require(length64(col, 1) == nnz && p[0] == 0 && static_cast<int64_t>(p[n]) == nnz, "invalid CSR storage");
         for (int i = 0; i < n; i++)
             require(p[i] <= p[i + 1], "non-monotone CSR pointers");
         in_range(col, g);
         if (canonical)
             for (int i = 0; i < n; i++)
-                for (int k = p[i]; k + 1 < p[i + 1]; k++)
+                for (Ptr k = p[i]; k + 1 < p[i + 1]; k++)
                     require(c[k] < c[k + 1], "ordered products need strictly increasing column indices");
     }
 };
 
-struct Bands : Rows<double> {
+template <class Ptr = int32_t, class Idx = int32_t> struct BandsT : Rows<double, Ptr, Idx> {
+    using Base = Rows<double, Ptr, Idx>;
+    using Base::ptr;
+    using Base::col;
+    using Base::value;
+    using Base::n;
+    using Base::g;
+    using Base::nnz;
     int nb;
-    std::vector<int> edge, cut;
-    Bands(const py::object& A, int w, int team) : Rows<double>(A, true) {
+    std::vector<int> edge;
+    std::vector<Ptr> cut;
+
+    BandsT(const py::object& A, int w, int team) : Base(A, true) {
         require(w > 0 && team > 0, "expected positive band width and team size");
         nb = 1 + (g - 1) / w;
         require(nb < std::numeric_limits<int>::max(), "too many bands");
         // An immutable bytes object can back both the Python CSR and these
         // slices. Store a private copy when an external caller owns the index.
         if (!py::isinstance<py::bytes>(col.base()))
-            col = Array<int>(col.size(), col.data());
+            col = Array<Idx>(col.size(), col.data());
         py::gil_scoped_release unlocked;
         // The canonical order sorts genes by expression. Split cumulative
         // nonzeros, not gene ids, so the densest bands do not serialize the
@@ -792,12 +815,14 @@ struct Bands : Rows<double> {
         edge.front() = 0;
         edge.back() = g;
         if (nb > 1) {
-            std::vector<int> prefix((size_t)g + 1, 0);
-            for (int i = 0; i < col.size(); i++)
+            std::vector<int64_t> prefix((size_t)g + 1, 0);
+            for (int64_t i = 0; i < nnz; i++)
                 ++prefix[col.data()[i] + 1];
             std::partial_sum(prefix.begin(), prefix.end(), prefix.begin());
             for (int t = 1; t < nb; t++) {
-                int stop = (int)(((int64_t)t * col.size()) / nb);
+                int64_t stop = (int64_t)(((double)t * (double)nnz) / nb);
+                if (nnz <= (std::numeric_limits<int64_t>::max() / std::max(nb, 1)))
+                    stop = ((int64_t)t * nnz) / nb;
                 auto at = std::lower_bound(prefix.begin(), prefix.end(), stop);
                 edge[t] = std::min(g - nb + t, std::max(edge[t - 1] + 1, (int)(at - prefix.begin())));
             }
@@ -805,12 +830,10 @@ struct Bands : Rows<double> {
         cut.resize((size_t)n * (nb + 1));
         offsets(n, nb, edge.data(), ptr.data(), col.data(), cut.data(), team);
     }
-    // For each column, sum r_i * (d_i r_i - W_i r) in the same two
-    // accumulators as the sparse diagonal and product. Rows visit neighbours
-    // in CSR order. No copy of r = diag(1 / depth) X is needed.
-    Array<double> variation(const py::object& A, const Array<double>& inv, const Array<double>& degree,
-                            int team) const {
-        Rows<double> Q(A);
+
+    template <class QPtr, class QIdx>
+    Array<double> variation_impl(const Rows<double, QPtr, QIdx>& Q, const Array<double>& inv,
+                                 const Array<double>& degree, int team) const {
         require(Q.n == n && Q.g == n && length(inv, 1) == n && length(degree, 1) == n && team > 0,
                 "invalid local-rate dimensions");
         Array<double> result({2, g});
@@ -830,27 +853,27 @@ struct Bands : Rows<double> {
             auto* d = degree.data();
             parallel(nb, team, 1, [&](int lo, int hi, int) {
                 for (int t = lo; t < hi; t++) {
-                    const int* at = cut.data() + (size_t)t * n;
+                    const Ptr* at = cut.data() + (size_t)t * n;
                     for (int i = 0; i < n; i++) {
-                        int a = at[i], b = at[(size_t)n + i];
+                        Ptr a = at[i], b = at[(size_t)n + i];
                         if (a == b)
                             continue;
-                        for (int v = a; v < b; v++) {
-                            int k = j[v];
+                        for (Ptr v = a; v < b; v++) {
+                            int k = static_cast<int>(j[v]);
                             double r = x[v] * rate[i];
                             row[k] += d[i] * (r * r);
                             active[k] = i;
                             value_here[k] = 0.;
                         }
-                        for (int q = p[i]; q < p[i + 1]; q++) {
-                            int other = neighbour[q];
-                            for (int r = at[other]; r < at[(size_t)n + other]; r++) {
-                                int k = j[r];
+                        for (QPtr q = p[i]; q < p[i + 1]; q++) {
+                            int other = static_cast<int>(neighbour[q]);
+                            for (Ptr r = at[other]; r < at[(size_t)n + other]; r++) {
+                                int k = static_cast<int>(j[r]);
                                 if (active[k] == i)
                                     value_here[k] += w[q] * (x[r] * rate[other]);
                             }
                         }
-                        for (int v = a; v < b; v++)
+                        for (Ptr v = a; v < b; v++)
                             cross[j[v]] += (x[v] * rate[i]) * value_here[j[v]];
                     }
                 }
@@ -858,6 +881,18 @@ struct Bands : Rows<double> {
         }
         return result;
     }
+
+    Array<double> variation(const py::object& A, const Array<double>& inv, const Array<double>& degree,
+                            int team) const {
+        auto pt_dt = A.attr("indptr").attr("dtype").attr("itemsize").cast<int>();
+        auto ix_dt = A.attr("indices").attr("dtype").attr("itemsize").cast<int>();
+        if (pt_dt == 4 && ix_dt == 4)
+            return variation_impl(Rows<double, int32_t, int32_t>(A), inv, degree, team);
+        if (pt_dt == 8 && ix_dt == 4)
+            return variation_impl(Rows<double, int64_t, int32_t>(A), inv, degree, team);
+        return variation_impl(Rows<double, int64_t, int64_t>(A), inv, degree, team);
+    }
+
     Array<double> product(const Array<int>& rows, const Array<double>& B, bool transposed, int team) const {
         int m = length(rows, 1), d = length(B, 2, 1);
         in_range(rows, n);
@@ -867,12 +902,16 @@ struct Bands : Rows<double> {
             py::gil_scoped_release unlocked;
             auto* y = out.mutable_data();
             std::fill_n(y, out.size(), 0.);
-            if (m && d)
-                (transposed ? adjoint : forward)(n, nb, m, d, cut.data(), col.data(), value.data(), rows.data(),
-                                                 B.data(), y, team);
+            if (m && d) {
+                if (transposed)
+                    adjoint(n, nb, m, d, cut.data(), col.data(), value.data(), rows.data(), B.data(), y, team);
+                else
+                    forward(n, nb, m, d, cut.data(), col.data(), value.data(), rows.data(), B.data(), y, team);
+            }
         }
         return out;
     }
+
     Array<double> tile(const Array<int>& rows, int a, int b) const {
         int m = length(rows, 1);
         in_range(rows, n);
@@ -889,18 +928,23 @@ struct Bands : Rows<double> {
     }
 };
 
-template <class T> struct Forms {
-    Rows<T> X;
-    Rows<double> G;
-    Forms(const py::object& A, const py::object& B) : X(A, true), G(B) {
+using Bands = BandsT<int32_t, int32_t>;
+using Bands64_32 = BandsT<int64_t, int32_t>;
+using Bands64 = BandsT<int64_t, int64_t>;
+
+template <class T, class PtrX = int32_t, class IdxX = int32_t, class PtrG = int32_t, class IdxG = int32_t>
+struct FormsT {
+    Rows<T, PtrX, IdxX> X;
+    Rows<double, PtrG, IdxG> G;
+    FormsT(const py::object& A, const py::object& B) : X(A, true), G(B) {
         require(G.n == G.g && G.n == X.n, "graph and data differ in size");
-        X.ptr = Array<int>(X.ptr.size(), X.ptr.data());
-        X.col = Array<int>(X.col.size(), X.col.data());
-        G.ptr = Array<int>(G.ptr.size(), G.ptr.data());
-        G.col = Array<int>(G.col.size(), G.col.data());
+        X.ptr = Array<PtrX>(X.ptr.size(), X.ptr.data());
+        X.col = Array<IdxX>(X.col.size(), X.col.data());
+        G.ptr = Array<PtrG>(G.ptr.size(), G.ptr.data());
+        G.col = Array<IdxG>(G.col.size(), G.col.data());
     }
-    Array<double> sum(int start, const py::object& A) const {
-        Rows<double> P(A);
+    template <class PtrP, class IdxP>
+    Array<double> sum_impl(int start, const Rows<double, PtrP, IdxP>& P) const {
         require(start >= 0 && start <= X.n - P.n && P.g == X.n, "invalid row span in second-hop graph");
         Array<double> out({4, X.g});
         {
@@ -912,10 +956,22 @@ template <class T> struct Forms {
         }
         return out;
     }
+    Array<double> sum(int start, const py::object& A) const {
+        auto pt_dt = A.attr("indptr").attr("dtype").attr("itemsize").cast<int>();
+        auto ix_dt = A.attr("indices").attr("dtype").attr("itemsize").cast<int>();
+        if (pt_dt == 4 && ix_dt == 4)
+            return sum_impl(start, Rows<double, int32_t, int32_t>(A));
+        if (pt_dt == 8 && ix_dt == 4)
+            return sum_impl(start, Rows<double, int64_t, int32_t>(A));
+        return sum_impl(start, Rows<double, int64_t, int64_t>(A));
+    }
 };
 
-template <class T> Array<T> propagate(const py::object& matrix, const Array<T>& X, int turns, int team) {
-    Rows<T> G(matrix);
+template <class T> using Forms = FormsT<T, int32_t, int32_t, int32_t, int32_t>;
+
+template <class T, class Ptr = int32_t, class Idx = int32_t>
+Array<T> propagate(const py::object& matrix, const Array<T>& X, int turns, int team) {
+    Rows<T, Ptr, Idx> G(matrix);
     int n = length(X, 2), d = length(X, 2, 1);
     require(turns > 0 && team > 0 && G.n == n && G.g == n, "invalid walk dimensions");
     Array<T> out({n, d});
@@ -1046,14 +1102,46 @@ PYBIND11_MODULE(_ordered, m) {
         .def("product", &Bands::product)
         .def("tile", &Bands::tile)
         .def("variation", &Bands::variation);
+    py::class_<Bands64_32>(m, "Bands64_32")
+        .def(py::init<const py::object&, int, int>())
+        .def("product", &Bands64_32::product)
+        .def("tile", &Bands64_32::tile)
+        .def("variation", &Bands64_32::variation);
+    py::class_<Bands64>(m, "Bands64")
+        .def(py::init<const py::object&, int, int>())
+        .def("product", &Bands64::product)
+        .def("tile", &Bands64::tile)
+        .def("variation", &Bands64::variation);
     py::class_<Forms<float>>(m, "Forms32")
         .def(py::init<const py::object&, const py::object&>())
         .def("sum", &Forms<float>::sum);
     py::class_<Forms<double>>(m, "Forms64")
         .def(py::init<const py::object&, const py::object&>())
         .def("sum", &Forms<double>::sum);
-    m.def("walk32", &propagate<float>);
-    m.def("walk64", &propagate<double>);
+    py::class_<FormsT<float, int64_t, int32_t, int32_t, int32_t>>(m, "Forms32_64_32")
+        .def(py::init<const py::object&, const py::object&>())
+        .def("sum", &FormsT<float, int64_t, int32_t, int32_t, int32_t>::sum);
+    py::class_<FormsT<double, int64_t, int32_t, int32_t, int32_t>>(m, "Forms64_64_32")
+        .def(py::init<const py::object&, const py::object&>())
+        .def("sum", &FormsT<double, int64_t, int32_t, int32_t, int32_t>::sum);
+    py::class_<FormsT<float, int64_t, int64_t, int64_t, int64_t>>(m, "Forms32_64")
+        .def(py::init<const py::object&, const py::object&>())
+        .def("sum", &FormsT<float, int64_t, int64_t, int64_t, int64_t>::sum);
+    py::class_<FormsT<double, int64_t, int64_t, int64_t, int64_t>>(m, "Forms64_64")
+        .def(py::init<const py::object&, const py::object&>())
+        .def("sum", &FormsT<double, int64_t, int64_t, int64_t, int64_t>::sum);
+    py::class_<FormsT<float, int64_t, int64_t, int32_t, int32_t>>(m, "Forms32_64_g32")
+        .def(py::init<const py::object&, const py::object&>())
+        .def("sum", &FormsT<float, int64_t, int64_t, int32_t, int32_t>::sum);
+    py::class_<FormsT<double, int64_t, int64_t, int32_t, int32_t>>(m, "Forms64_64_g32")
+        .def(py::init<const py::object&, const py::object&>())
+        .def("sum", &FormsT<double, int64_t, int64_t, int32_t, int32_t>::sum);
+    m.def("walk32", &propagate<float, int32_t, int32_t>);
+    m.def("walk64", &propagate<double, int32_t, int32_t>);
+    m.def("walk32_64_32", &propagate<float, int64_t, int32_t>);
+    m.def("walk64_64_32", &propagate<double, int64_t, int32_t>);
+    m.def("walk32_64", &propagate<float, int64_t, int64_t>);
+    m.def("walk64_64", &propagate<double, int64_t, int64_t>);
     m.def("ward", &linkage);
     m.def("assign", &assign);
     m.def("gains", &gains);
