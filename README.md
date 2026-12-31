@@ -1,5 +1,7 @@
 # SOLSTICE
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 **Zero-tuning spatial transcriptomics for tissue domains, spatial genes, and cell-cell signaling.**
 
 SOLSTICE finds spatial tissue regions, spatially variable genes, and cell-cell signaling interactions across 2D, 3D, serial-section 3D, and multi-sample cohorts on CPU or CUDA GPU, with no dataset-specific tuning knobs.
