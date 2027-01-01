@@ -3,18 +3,21 @@
 
 Usage:
   python3 benchmarks/reproduce.py --quick [--out results.json]
-  python3 benchmarks/reproduce.py --all --data-dir ./data [--out results.json]
+  python3 benchmarks/reproduce.py --all --data-dir ./data [--label COLUMN] [--out results.json]
+
+--all needs anndata and reads every .h5ad and .pbx slide that you put into --data-dir (coordinates in .obsm["spatial"], an expert
+annotation in .obs). Nothing is downloaded. The human cortex slides of our benchmark come from the spatialLIBD package, the mouse
+cortex slides from SDMBench.
 """
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import pathlib
 import sys
 import time
-import urllib.error
-import urllib.request
 from typing import Any
 
 import numpy as np
@@ -24,31 +27,7 @@ from sklearn.metrics import adjusted_rand_score
 import solstice
 
 
-# Public open spatial transcriptomics benchmark datasets (Zenodo / SODB / spatialLIBD mirrors).
-# Users may also drop any local .h5ad or .pbx files into --data-dir.
-PUBLIC_DATASETS: list[dict[str, str]] = [
-    {
-        "name": "sdm_osmfish_ssc",
-        "platform": "osmFISH",
-        "label_col": "Region",
-        "url": "https://zenodo.org/records/10459050/files/osmfish_remove_excluded.h5ad?download=1",
-        "filename": "sdm_osmfish_ssc.h5ad",
-    },
-    {
-        "name": "sdm_starmap_bz5",
-        "platform": "STARmap",
-        "label_col": "ground_truth",
-        "url": "https://zenodo.org/records/10459050/files/STARmap_20180505_BY3_1k.h5ad?download=1",
-        "filename": "sdm_starmap_by3_1k.h5ad",
-    },
-    {
-        "name": "dlpfc_151673",
-        "platform": "10x Visium",
-        "label_col": "layer_guess",
-        "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5ad/151673.h5ad",
-        "filename": "dlpfc_151673.h5ad",
-    },
-]
+LABELS = ("Region", "layer_guess", "ground_truth", "domain", "cluster")                  # columns of .obs that may hold an expert annotation
 
 
 def _make_layered_tissue(seed: int = 0, nx: int = 24, ny: int = 18, n_genes: int = 48):
@@ -83,9 +62,28 @@ def _run_textbook_scanpy_pca_leiden(X: sp.spmatrix, n_domains: int | None = None
     n_pcs = min(50, adata.n_obs - 1, adata.n_vars - 1)
     sc.tl.pca(adata, n_comps=max(2, n_pcs), random_state=0)
     sc.pp.neighbors(adata, n_pcs=max(2, n_pcs), random_state=0)
+    found: dict[int, tuple[float, np.ndarray]] = {}
+
+    def groups(resolution: float) -> int:
+        sc.tl.leiden(adata, resolution=resolution, random_state=0, flavor="igraph", n_iterations=2, directed=False)
+        labels = adata.obs["leiden"].astype(str).to_numpy()
+        found.setdefault(len(np.unique(labels)), (resolution, labels))
+        return len(np.unique(labels))
+
     try:
-        sc.tl.leiden(adata, resolution=0.5, random_state=0, flavor="igraph", n_iterations=2, directed=False)
-        return adata.obs["leiden"].astype(str).to_numpy(), "ok"
+        if n_domains is None:
+            k = groups(1.0)
+            return found[k][1], f"ok (resolution 1, K={k})"
+        low, high = 0.0, 1.0
+        while groups(high) < n_domains and high < 1000.0:
+            low, high = high, 2.0 * high
+        for _ in range(30):                                                                 # the more resolution, the more groups
+            if n_domains in found:
+                break
+            middle = 0.5 * (low + high)
+            low, high = (middle, high) if groups(middle) < n_domains else (low, middle)
+        k = min(found, key=lambda q: (abs(q - n_domains), q))
+        return found[k][1], f"ok (resolution {found[k][0]:.3g}, K={k})"
     except Exception as exc:
         return None, f"leiden unavailable ({exc})"
 
@@ -208,77 +206,55 @@ def run_quick() -> dict[str, Any]:
     }
 
 
-def _download_if_missing(url: str, dst: pathlib.Path) -> tuple[bool, str]:
-    if dst.exists() and dst.stat().st_size > 0:
-        return True, "cached"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(dst.suffix + ".part")
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": f"solstice-spatial/{solstice.__version__}"})
-        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as fh:
-            while True:
-                chunk = resp.read(1024 * 1024)
-                if not chunk:
-                    break
-                fh.write(chunk)
-        tmp.replace(dst)
-        return True, "downloaded"
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        if tmp.exists():
-            tmp.unlink()
-        return False, f"skipped (download unavailable: {exc})"
+def _slides(data_dir: pathlib.Path) -> list[pathlib.Path]:
+    return sorted(p for p in data_dir.glob("*") if p.suffix in (".h5ad", ".pbx")) if data_dir.is_dir() else []
 
 
-def run_all(data_dir: pathlib.Path) -> dict[str, Any]:
-    """Run --quick plus public open spatial transcriptomics datasets cached in --data-dir."""
+def run_all(data_dir: pathlib.Path, label: str | None = None) -> dict[str, Any]:
+    """Run --quick, then every .h5ad and .pbx slide in --data-dir."""
+    import anndata as ad
+
     out = run_quick()
-    out["mode"] = "all"
-    out["data_dir"] = str(data_dir)
-    rows = []
-    try:
-        import anndata as ad
-    except ImportError:
-        out["public_datasets"] = []
-        out["note"] = "Install anndata (pip install anndata) to evaluate public .h5ad datasets."
-        return out
+    out["mode"], out["data_dir"], rows = "all", str(data_dir), []
+    for path in _slides(data_dir):
+        if path.suffix == ".pbx":
+            from solstice._pbx import PbxReader
 
-    for spec in PUBLIC_DATASETS:
-        dst = data_dir / spec["filename"]
-        ok, status = _download_if_missing(spec["url"], dst)
-        if not ok:
-            rows.append({"dataset": spec["name"], "platform": spec["platform"], "status": status})
+            with PbxReader(path) as reader:
+                adata = reader.to_anndata(load_counts=True)
+        else:
+            adata = ad.read_h5ad(path)
+        if "spatial" not in adata.obsm:
+            rows.append({"dataset": path.stem, "status": "skipped (no .obsm['spatial'])"})
             continue
-        adata = ad.read_h5ad(dst)
         coords = np.asarray(adata.obsm["spatial"], dtype=np.float64)
         X = adata.X.tocsr() if sp.issparse(adata.X) else np.asarray(adata.X)
-        lcol = spec["label_col"] if spec["label_col"] in adata.obs.columns else next(
-            (c for c in ("Region", "layer_guess", "ground_truth", "domain", "cluster") if c in adata.obs.columns), None
-        )
+        column = next((c for c in ((label,) if label else LABELS) if c in adata.obs.columns), None)
         t0 = time.perf_counter()
         r_ak = solstice.SOLSTICE(device="cpu", seed=0).fit(X, coords)
-        wall_ak = round(time.perf_counter() - t0, 2)
         entry: dict[str, Any] = {
-            "dataset": spec["name"],
-            "platform": spec["platform"],
+            "dataset": path.stem,
             "n_cells": int(adata.n_obs),
             "n_genes": int(adata.n_vars),
-            "status": status,
+            "label_column": column,
             "solstice_auto_k": int(r_ak.n_domains),
-            "wall_s": wall_ak,
+            "wall_s": round(time.perf_counter() - t0, 2),
+            "status": "ok" if column else "ok (no annotation found; name one with --label)",
         }
-        if lcol is not None:
-            vals = adata.obs[lcol].astype(object).to_numpy()
+        if column is not None:
+            vals = adata.obs[column].astype(object).to_numpy()
             valid = np.array([v is not None and v == v and str(v).strip() not in ("", "nan", "NA", "None") for v in vals], dtype=bool)
-            y = adata.obs[lcol].astype(str).to_numpy()[valid]
+            y = adata.obs[column].astype(str).to_numpy()[valid]
             K = int(len(np.unique(y)))
             r_fk = solstice.SOLSTICE(device="cpu", seed=0).fit(X, coords, n_domains=K)
+            entry["annotated_k"] = K
             entry["solstice_fk_ari"] = round(float(adjusted_rand_score(y, r_fk.domains[valid])), 4)
             entry["solstice_ak_ari"] = round(float(adjusted_rand_score(y, r_ak.domains[valid])), 4)
             sc_lab, sc_st = _run_textbook_scanpy_pca_leiden(X if sp.issparse(X) else sp.csr_matrix(X), n_domains=K)
             entry["scanpy_ari"] = None if sc_lab is None else round(float(adjusted_rand_score(y, sc_lab[valid])), 4)
             entry["scanpy_status"] = sc_st
         rows.append(entry)
-    out["public_datasets"] = rows
+    out["slides"] = rows
     return out
 
 
@@ -295,23 +271,29 @@ def _print_table(res: dict[str, Any]) -> None:
     print(f"  SVG       : planted recall={sg['planted_marker_recall_q05']:.4f} | null FP={sg['null_gene_fp_of_24']}/24")
     cc = res["signaling"]
     print(f"  Signaling : const(L=1,R=1) FP={cc['const_L1_R1_bct_fp']} | contiguous noise FP={cc['contiguous_noise_bct_fp_of_128']}/128 | planted 0->1 q={cc['planted_0_to_1_qval']:.2e}")
-    if res.get("public_datasets"):
+    if res.get("slides"):
         print("-" * 72)
-        print(f"  {'Dataset':20s} | {'Platform':10s} | {'SOLSTICE fK':11s} | {'SOLSTICE aK':11s} | {'Scanpy':8s} | Status")
-        for row in res["public_datasets"]:
-            print(f"  {row['dataset']:20s} | {row['platform']:10s} | {str(row.get('solstice_fk_ari', '-')):11s} | {str(row.get('solstice_ak_ari', '-')):11s} | {str(row.get('scanpy_ari', '-')):8s} | {row['status']}")
+        print(f"  {'Slide':24s} | {'K':>3s} | {'fixed-K ARI':11s} | {'auto-K ARI':10s} | {'Scanpy ARI':10s} | Status")
+        for row in res["slides"]:
+            print(f"  {row['dataset']:24s} | {str(row.get('annotated_k', '-')):>3s} | {str(row.get('solstice_fk_ari', '-')):11s} | {str(row.get('solstice_ak_ari', '-')):10s} | {str(row.get('scanpy_ari', '-')):10s} | {row['status']}; Scanpy: {row.get('scanpy_status', '-')}")
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Reproduce SOLSTICE accuracy, invariants, signaling, and 5-class nulls.")
     grp = ap.add_mutually_exclusive_group(required=True)
     grp.add_argument("--quick", action="store_true", help="Fast (<60s) zero-download self-contained reproduction.")
-    grp.add_argument("--all", action="store_true", help="Run --quick plus public open spatial datasets in --data-dir.")
-    ap.add_argument("--data-dir", type=pathlib.Path, default=pathlib.Path("./data"), help="Cache directory for public datasets.")
+    grp.add_argument("--all", action="store_true", help="Run --quick, then every .h5ad and .pbx slide in --data-dir.")
+    ap.add_argument("--data-dir", type=pathlib.Path, default=pathlib.Path("./data"), help="Folder with your slides (.h5ad or .pbx).")
+    ap.add_argument("--label", default=None, help=f"Column of .obs with the annotation (default: the first of {', '.join(LABELS)}).")
     ap.add_argument("--out", type=pathlib.Path, default=None, help="Optional JSON summary output path.")
     args = ap.parse_args(argv)
 
-    res = run_quick() if args.quick else run_all(args.data_dir)
+    if args.all:
+        if not _slides(args.data_dir):
+            ap.error(f"no .h5ad or .pbx slide in {args.data_dir}: put your slides there, or use --quick")
+        if importlib.util.find_spec("anndata") is None:
+            ap.error("--all needs anndata: pip install 'solstice-spatial[anndata]'")
+    res = run_quick() if args.quick else run_all(args.data_dir, args.label)
     _print_table(res)
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

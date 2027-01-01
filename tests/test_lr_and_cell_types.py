@@ -43,7 +43,7 @@ def test_cell_types_are_not_said_to_signal_because_they_are_deep(kind, logarithm
     pairs = [((a,), (b,), None, f"{a}_{b}", str(a), str(b)) for a, b in [rng.choice(80, 2, replace=False) for _ in range(80)] + [(g, g) for g in range(8)]]
     dec = solstice.SpatialComplex(c, device="cpu")
     for types in (domains, size):
-        table = _by_cell_type_table(dec, solstice.signaling.sp.csc_matrix(X), np.arange(80), pairs, types)
+        table = _by_cell_type_table(dec, X, np.arange(len(X)), pairs, types)
         assert (table["q_val"] < 0.05).mean() <= 0.01 and (table["p_val"] < 0.05).mean() < 0.09
 
 

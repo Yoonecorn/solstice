@@ -48,7 +48,7 @@ from .domains import _block_krylov_svd
 from ._lr_resources import get_lr_resource
 from ._pbx import is_pbx_source, load_pbx
 from .geometry import SpatialComplex
-from .solver import blocks_of, cores, share_out, use_threads
+from .solver import blocks_of, cores, share_out, trim_heap, use_threads
 
 REACHES = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)                                           # steps from cell to cell by which a ligand may spread
 AROUND = (1, 4, 16)                                                                         # steps from cell to cell to a cell's surroundings
@@ -902,19 +902,24 @@ class _Exposure:
         The terms of every sum by their size (bins x responses x exposures), the largest first: how many there are, and how large; and how many neighbours fall alike. That is so many
         as leave as many cells that matter for the exposure as there are if neighbours share that much; but where few terms are large by themselves, neighbours do not make them fewer.
         """
-        q, m = len(REACHES), self.rest.shape[1]
+        q, m, blocks = len(REACHES), self.rest.shape[1], blocks_of(len(self.rest), 1 << 14)     # where cells are many, room is dear
         # a part of a cell's own accident went into what is held equal; if that is most of it, who knows
-        F = self.large / (self.left * np.maximum(self.left, 0.5))[:, None].astype(np.float32)
-        (count, squares), (top, even) = np.empty((2, 256, m, q)), np.empty((2, m, q))
+        less = (self.left * np.maximum(self.left, 0.5))[:, None].astype(np.float32)
+        (count, squares), (top, even) = np.zeros((2, 256, m, q)), np.empty((2, m, q))
+
+        def terms_of(b: slice, r: int) -> tuple[np.ndarray, np.ndarray]:
+            e2 = (self.E[b][:, [r]] if self.steep is None else self.E[b][:, [r]] + self.E[b][:, [q + r]] * self.worth[:, r].astype(np.float32)) ** 2
+            return e2, self.large[b] / less[b] * e2
+
         for r in range(q):
-            e2 = (self.E[:, [r]] if self.steep is None else self.E[:, [r]] + self.E[:, [q + r]] * self.worth[:, r].astype(np.float32)) ** 2
-            even[:, r] = _per(np.sum(e2**2, axis=0, dtype=np.float64), np.sum(e2, axis=0, dtype=np.float64) ** 2)
-            t = F * e2
-            top[:, r] = t.max(axis=0)
-            t = _per(t, top[:, r])
-            at = np.clip(-4.0 * np.log2(np.maximum(t, 1e-30)), 0.0, 255.0).astype(np.int64) + 256 * np.arange(m)      # 8 to an octave of a term
-            for out, weight in ((count, (t > 0.0).ravel()), (squares, t.ravel())):
-                out[:, :, r] = np.bincount(at.ravel(), weight, 256 * m).reshape(m, 256).T
+            sums = [(np.sum(e2, axis=0, dtype=np.float64), np.sum(e2**2, axis=0, dtype=np.float64), t.max(axis=0)) for e2, t in (terms_of(b, r) for b in blocks)]
+            one, two, high = (np.stack(part) for part in zip(*sums))
+            even[:, r], top[:, r] = _per(two.sum(axis=0), one.sum(axis=0) ** 2), high.max(axis=0)
+            for b in blocks:
+                t = _per(terms_of(b, r)[1], top[:, r])
+                at = np.clip(-4.0 * np.log2(np.maximum(t, 1e-30)), 0.0, 255.0).astype(np.int64) + 256 * np.arange(m)      # 8 to an octave of a term
+                for out, weight in ((count, (t > 0.0).ravel()), (squares, t.ravel())):
+                    out[:, :, r] += np.bincount(at.ravel(), weight, 256 * m).reshape(m, 256).T
         terms = _per(np.sum(squares, axis=0) ** 2, np.sum(_per(squares**2, count), axis=0))
         return count, np.sqrt(_per(squares, count) * top), 1.0 + np.maximum(growth - 1.0, 0.0) * np.minimum(even * terms, 1.0)
 
@@ -1175,8 +1180,8 @@ def _capture_classes(dec: SpatialComplex, v: np.ndarray, rest: np.ndarray) -> tu
 
 def _by_cell_type_table(
     dec: SpatialComplex,
-    X_pos: sp.csc_matrix,
-    place: np.ndarray,
+    X: np.ndarray | sp.spmatrix,
+    order: np.ndarray,
     pairs: list,
     groups: np.ndarray,
 ) -> pd.DataFrame:
@@ -1200,17 +1205,19 @@ def _by_cell_type_table(
     kind = sp.csr_matrix((np.ones(N), (np.arange(N), code)), shape=(N, K))
     of = lambda W, v: np.asarray((W @ kind.multiply(v[:, None]).tocsr()).todense())  # noqa: E731     at every cell what the cells of each type around it have of v
     weight = kind.T @ of(G, np.ones(N))                                                     # receivers x senders
-    counts = sp.csc_matrix(maybe_recover_counts(sp.csr_matrix(X_pos))[0]).maximum(0.0)      # values on one common depth still tell the depth that they were measured at
+    counts, found = maybe_recover_counts(X)                                                 # values on one common depth still tell the depth that they were measured at
+    X = sp.csc_matrix(X)                                                                    # cells as they were given; those of dec are these in this order
+    counts = (sp.csc_matrix(counts) if found else X).maximum(0.0)
     captured = lambda A: np.column_stack([np.asarray(A.sum(axis=1)).ravel(), np.asarray((A > 0).sum(axis=1)).ravel()]).astype(np.float64)  # noqa: E731     how much, and how many genes
-    whole = captured(counts)
+    whole = captured(counts)[order]
 
     @lru_cache(maxsize=8)
     def entity(genes: tuple[int, ...]) -> tuple[np.ndarray, ...]:
         """A gene, or the geometric mean of the parts of a complex; its mean and variance among cells captured equally well, and these classes of cells."""
-        own = [int(place[g]) for g in genes]
-        parts = np.maximum(X_pos[:, own].toarray().astype(np.float64), 0.0)
+        own = list(genes)
+        parts = np.maximum(X[:, own].toarray()[order].astype(np.float64), 0.0)
         v = parts[:, 0] if len(genes) == 1 else np.prod(parts, axis=1) ** (1.0 / len(genes))
-        c, n = _capture_classes(dec, v, whole - captured(counts[:, sorted(set(own))]))
+        c, n = _capture_classes(dec, v, whole - captured(counts[:, sorted(set(own))])[order])
         size = np.bincount(c, minlength=n)
         mean = np.bincount(c, v, n) / np.maximum(size, 1)
         var = np.bincount(c, (v - mean[c]) ** 2, n) / np.maximum(size - 1.0, 1.0)
@@ -1334,17 +1341,18 @@ def _find_signaling_impl(
     holds, dec = np.asarray(X @ per_size(X)).ravel(), copy(dec)                             # sections, and cells at one place, by what they hold, in whatever units and of whatever name
     dec.sample_codes = np.argsort(np.argsort(np.bincount(dec.sample_codes, holds)))[dec.sample_codes]
     order = canonical_cell_order(dec.place, dec.sample_codes, tie_key=holds)
-    X_ord = sp.csc_matrix(in_one_order(X, order, np.arange(G), np.float64)[0])
-    X_ord.eliminate_zeros()
-    if not np.isfinite(X_ord.data.sum()):
+    given, X = X, in_one_order(X, order, np.arange(G), np.float64)[0]
+    X = sp.csr_matrix(X)
+    X.eliminate_zeros()
+    if not np.isfinite(X.data.sum()):
         raise ValueError("X holds values that are not finite.")
-    X, genes = in_one_order(X_ord @ sp.diags(per_size(X_ord)), None)                         # whatever order and units cells and genes come in, the result is the same
+    X.data *= per_size(X.tocsc())[X.indices]
+    X, genes = in_one_order(X, None)                                                        # whatever order and units cells and genes come in, the result is the same
     dec, place, X = dec.taken_in(order), np.argsort(genes), sp.csc_matrix(X)
-    X_pos = sp.csc_matrix(X_ord[:, genes])
-    del X_ord
     cells = _Cells(dec, X, pd.factorize(np.asarray(domains)[order])[0] + 1)
     waves, far_apart = _Waves(dec.place, float(np.median(dec.own_h0)), dec.sample_codes, cells.whole, cells.left), _Apart(dec.place, dec.sample_codes)
     judges, every = _Judges(cells, waves), _Genes(cells) if any(t is None for _, _, t, *_ in pairs) else None
+    trim_heap()
     square = np.sum(dec.place**2, axis=1)                                                   # a ligand that diffuses, and is lost over a length, comes from as far
     steps = [float(np.mean(a[:, -1] - 2.0 * np.sum(a[:, :-1] * dec.place, axis=1) + square)) for a in cells.around(np.column_stack([dec.place, square]), REACHES)]
     lengths = dec.unit * np.sqrt(np.maximum(steps, 1e-300) / (2.0 * dec.ndim))
@@ -1448,19 +1456,22 @@ def _find_signaling_impl(
                 beside.fitted(beyond_, borne)
             if not t:
                 whatever.judged(among, spared, equal, answers)
-                through.given, through.rest = np.hstack([given, far]), np.hstack([through.rest, strayed])
+                if far.shape[1]:
+                    through.given, through.rest = np.hstack([given, far]), np.hstack([through.rest, strayed])
                 through.fit = np.vstack([through.fit, np.zeros((far.shape[1], q))])
                 if beside is not None:
                     beside.judged(among, spared, equal[:, :1], borne)
             trees[t] = mine[t] = apart[t] = responses[t] = None
-        through.large = np.hstack([through.large, squares])
+        through.large = np.hstack([through.large, squares]) if far.shape[1] else through.large
         return [whatever, through, *([] if beside is None else [beside])]
 
     joined = lambda *parts: np.concatenate(parts, axis=1, dtype=np.float32)
     closed = lambda *asked: [E.closed() for E in exposures(*asked)]                         # when the trees and all that was made of them are gone: a closed one needs room itself
     rehearsal = lambda l, r, trees=list(cells.alike([])) if judges.pairs else []: closed(ligand := of_one_size([l]), of_one_size([r]), near_of(ligand), trees, np.zeros((N, 0)))
-    judges.rehearse(rehearsal, max(4, 2**22 // N))
+    crew = max(3, 2**21 // N)                                                               # each holds columns of its own: many cells, few at once
+    judges.rehearse(rehearsal, crew)
     del rehearsal                                                                           # and with it its trees
+    trim_heap()
 
     def of_entity(idx_tup: tuple[int, ...]) -> np.ndarray:
         if len(idx_tup) == 1:
@@ -1468,7 +1479,7 @@ def _find_signaling_impl(
         # Exact geometric mean of subunit expression for heteromeric complexes (CellChat / LIANA+ / CellPhoneDB).
         prod_v = np.ones(N, dtype=np.float64)
         for g_i in idx_tup:
-            prod_v *= np.maximum(X_pos[:, int(place[g_i])].toarray().ravel(), 0.0)
+            prod_v *= np.maximum(X[:, int(place[g_i])].toarray().ravel(), 0.0)              # in units of their own: that changes the mean by a factor only
         geom = np.power(prod_v, 1.0 / len(idx_tup))
         mu_g = float(np.mean(geom))
         centered = geom - mu_g
@@ -1510,14 +1521,17 @@ def _find_signaling_impl(
         q, best = int(np.argmax(fit**2)), (np.arange(len(fits)), np.argmax(fits**2, axis=1))
         row.update(t_stat=float(t[q]), effect_r=float(fit[q]), length_scale=_peak(fit**2, lengths))
         found = dict(pair=label, gene=names[genes[which]], p_val=each, q_val=tests, t_stat=T[best], effect_r=fits[best])
+        trim_heap()
         return row, pd.DataFrame(dict(**found, length_scale=[_peak(f**2, lengths) for f in fits]))
 
-    done = share_out(of_ligand, sorted({p[0] for p in pairs}), max(4, 2**22 // N))          # each holds columns of its own: many cells, few at once
+    done = share_out(of_ligand, sorted({p[0] for p in pairs}), crew)
     done = sorted((o for part in done for o in part), key=lambda o: o[0])
     table = pd.DataFrame([row for _, row, _ in done])
     for kind in ("", "ligand_", "spread_", "coloc_"):
         asked = table[f"{kind}p_val"].notna()
         table.loc[asked, f"{kind}q_val"] = bh_fdr(table.loc[asked, f"{kind}p_val"].to_numpy())
     groups_ord = np.asarray(cell_types if cell_types is not None else domains)[order]
-    by_ct = _by_cell_type_table(dec, X_pos, place, pairs, groups_ord)
+    del X, cells, waves, far_apart, judges, every
+    trim_heap()
+    by_ct = _by_cell_type_table(dec, given, order, pairs, groups_ord)
     return CCCResult(table[columns], pd.concat([r for _, _, r in done], ignore_index=True), by_cell_type=by_ct, n_skipped_pairs=n_skipped)

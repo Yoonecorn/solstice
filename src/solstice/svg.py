@@ -37,6 +37,7 @@ from .canonical import (
 from .depth import DepthCurves
 from .focal import HotSpots, like_cells
 from .geometry import NyquistGrid, SpatialComplex
+from .units import OfTotals, in_one_form
 from .solver import share_out
 from .tilenull import TileNull
 
@@ -603,7 +604,9 @@ def _find_svgs_impl(
     zero_one = bool(_allow_count_model and state_basis is None and not counts and is_binary_count_matrix(X))
     if _allow_count_model and state_basis is None and (not counts) and (not zero_one):
         X, counts = maybe_recover_counts(X)
-        if counts and sp.issparse(X):
+        if not counts and (totals := OfTotals.of(Y := in_one_form(X))) is not None:
+            X = totals(Y)                                                # how much was seen of a cell is not what it expresses
+        if sp.issparse(X):
             X = X.tocsc()
     undivided = counts or zero_one
     if undivided and not sp.issparse(X):

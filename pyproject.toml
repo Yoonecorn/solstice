@@ -4,13 +4,27 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solstice-spatial"
-version = "0.26.0"
+version = "0.27.0"
 description = "Unified zero-tuning spatial operator framework for tissue domains, calibrated spatially variable genes, and physics-informed causal cell-cell communication"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Alexander Tarashansky", email = "alec@openevidence.com" }]
 requires-python = ">=3.10"
+keywords = ["spatial transcriptomics", "spatial domains", "spatially variable genes", "cell-cell communication", "single-cell", "bioinformatics"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.11",

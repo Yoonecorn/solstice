@@ -6,38 +6,34 @@ Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's 
 
 SOLSTICE finds spatial tissue regions, spatially variable genes, and cell-cell signaling interactions across 2D, 3D, serial-section 3D, and multi-sample cohorts on CPU or CUDA GPU, with no dataset-specific tuning knobs.
 
-https://github.com/user-attachments/assets/cd3b07a4-be65-427e-be07-d0072885326e
-
-*SOLSTICE overview video (4:33; [full 1080p60 MP4](https://github.com/openevidence/solstice/releases/download/v0.4.0/SOLSTICE_explainer_1080p60.mp4)).*
-
 ## Benchmarks
 
-![SOLSTICE benchmarks across 15 real slides, scaling, and controls](figures/fig_benchmarks.png)
+![SOLSTICE benchmarks across 15 real slides, scaling, and controls](https://raw.githubusercontent.com/openevidence/solstice/main/figures/fig_benchmarks.png)
 
-- **Highest domain accuracy across real slides:** SOLSTICE reaches a median ARI of **0.66** when given the domain count and **0.60** when inferring it automatically across 15 public human cortex and mouse imaging slides, outperforming STAGATE, BANKSY, GraphST, BayesSpace, SpaGCN, and Scanpy + Leiden.
-- **Fast on CPU and scales to millions of cells:** Real slides finish in a geometric mean of **8.1 seconds** and **0.60 GiB** of memory on 8 CPU threads, and a 2-million-cell, 5,000-gene tissue completes in **8.3 minutes** using **13 GiB** of RAM.
-- **Strict false-discovery control and invariance:** Zero false calls across 480 adversarial null, depth-gradient, mixed cell-size, and geometric invariance checks (with roughly 1 false split per 100 correlated random-noise controls), alongside **0.941** cortical layer marker AUROC across human DLPFC slides.
+- **Accurate domains without being told how many:** On 15 public slides of human and mouse cortex, SOLSTICE infers the number of domains itself and reaches a median adjusted Rand index (ARI, 1 = identical to the expert annotation) of **0.60**. That is 0.11 to 0.42 above STAGATE, BANKSY, GraphST, BayesSpace, SpaGCN, and Scanpy + Leiden. Given the number, it reaches **0.66**. In other tissues, where every method is given the number, accuracy is about level with BANKSY and Scanpy + Leiden.
+- **Fast on CPU and scales to millions of cells:** Real slides finish in a geometric mean of **8.1 seconds** and **0.60 GiB** of memory on 8 CPU threads. A simulated tissue of 2 million cells and 5,000 genes, 1% of the values nonzero, takes **6.1 minutes** and **13 GiB** on 8 threads of an AMD EPYC processor; denser data takes longer.
+- **Few false discoveries:** No false call in 480 control runs (tissue without structure, uneven sequencing depth, mixed cell sizes, shuffled, rotated and mirrored tissue), and about 1 false split per 100 runs on correlated random noise, alongside **0.941** cortical layer marker AUROC across human DLPFC slides.
 
 ## Cell-Cell Signaling
 
-![SOLSTICE signaling across public tools, null tissues, planted responses, melanoma interferon, range, and runtime](figures/fig2_signaling.png)
+![SOLSTICE signaling across public tools, null tissues, planted responses, melanoma interferon, range, and runtime](https://raw.githubusercontent.com/openevidence/solstice/main/figures/fig2_signaling.png)
 
 - **Calibrated across multi-type tissues:** Comparing cells matched by kind, state, depth, surroundings, and place cuts multi-type null calls from **22–30% to 2–6%** while outperforming LIANA+ and SpatialDM on real MERFISH and Visium co-localization (**3–4%** unrelated calls vs **100%** planted detection).
-- **Finds both rising and falling responses:** Detects inhibitory targets (**93%** MERFISH, **64%** Visium) and target-free responses across all genes, scaling 16 pairs on 640,000 cells in **4.2 minutes** and 16-section cohorts of 175,000 cells in **7 minutes**.
+- **Finds both rising and falling responses:** Detects inhibitory targets (**93%** MERFISH, **64%** Visium) and target-free responses across all genes, scaling 16 pairs on 640,000 cells in about **10 minutes** on 8 CPU threads and 16-section cohorts of 175,000 cells in **7 minutes**.
 
-## Tissue Maps & Non-Convex Geometry
+## Tissue Geometry
 
-![SOLSTICE tissue domains, non-convex lumen diffusion, and breast cancer tumor microenvironment](figures/fig1_domains_and_tme.png)
-
-SOLSTICE models transport directly on the cellular tissue mesh rather than straight-line Euclidean disks, keeping molecular diffusion from leaking across empty lumens, cavities, or anatomical fissures. The mesh is built the same way for any number of cells in two or three dimensions, and regions are counted without a preset maximum. Fitted domains transfer to unseen slides without retraining.
+SOLSTICE models transport directly on the cellular tissue mesh rather than straight-line Euclidean disks, keeping molecular diffusion from leaking across empty lumens, cavities, or anatomical fissures. The mesh is built the same way for any number of cells in two or three dimensions, and regions are counted without a preset maximum. Fitted domains transfer to unseen slides without retraining. Raw counts and log-normalized or gene-scaled values of the same tissue are read as the same counts.
 
 ## Install
 
 ```bash
-pip install solstice-spatial              # CPU with prebuilt C++17 wheels (Python 3.10–3.14)
+pip install solstice-spatial              # CPU; prebuilt C++17 kernels on Linux x86-64 (Python 3.10–3.14)
 pip install "solstice-spatial[anndata]"   # optional AnnData / Scanpy integration
 pip install "solstice-spatial[cuda]"      # optional PyTorch CUDA acceleration
 ```
+
+On other platforms the same command installs a pure Python version, which gives the same results more slowly.
 
 ## Quickstart
 
@@ -57,7 +53,7 @@ domains = adata.obs["solstice_domain"]
 res = model.transform_anndata(unseen_adata, spatial_key="spatial")
 
 # Or pass a .pbx spatial file or HTTPS URL directly (zero extra dependencies)
-domains = model.fit("tissue.pbx")
+domains = model.fit("tissue.pbx").domains
 svgs = solstice.find_svgs("tissue.pbx")
 sig = solstice.find_signaling("tissue.pbx", lr_pairs=[("LigandA", "ReceptorB")])
 ```
@@ -66,19 +62,20 @@ For raw NumPy arrays and SciPy sparse matrices, pass `(X, coords)` directly to `
 
 ## How It Works
 
-SOLSTICE builds an intrinsic coordinate frame and cellular neighborhood graph from the tissue geometry, so rotating, mirroring, rescaling, or reordering cells does not change the result. It separates local cell-state variation from sequencing depth and spatial scale using Discrete Exterior Calculus diffusion operators, merges multi-scale neighborhood partitions into coherent tissue domains while automatically choosing the number of regions, and calibrates spatial gene and signaling p-values against matched null distributions directly on the tissue mesh.
+SOLSTICE builds an intrinsic coordinate frame and cellular neighborhood graph from the tissue geometry, so rotating, mirroring, rescaling, or reordering cells does not change the result (for perfectly regular grids, see below). It separates local cell-state variation from sequencing depth and spatial scale using Discrete Exterior Calculus diffusion operators, merges multi-scale neighborhood partitions into coherent tissue domains while automatically choosing the number of regions, and calibrates spatial gene and signaling p-values against matched null distributions directly on the tissue mesh.
 
 ## Limitations & Tradeoffs
 
-- **Correlated random noise:** On pure correlated Gaussian noise with no spatial domains, automatic domain-count selection produces roughly 1 false split per 100 runs. Log-normalized data with very uneven depth, from which counts cannot be recovered, can also be split where there is nothing to find (1 of 48 structureless slides of 65,000 cells with varied inputs).
+- **Correlated random noise:** On pure correlated Gaussian noise with no spatial domains, automatic domain-count selection produces roughly 1 false split per 100 runs. None of 48 structureless slides of 65,000 cells is split, whether raw counts or normalized values with very uneven depth are passed.
+- **Perfectly regular grids:** On a rectangle or hexagon of evenly spaced spots that is its own mirror image, p-values of spatial genes and signaling can change when the tissue is rotated or mirrored, and a few cells can change their domain. Real tissue outlines were not affected in our tests.
+- **Pass counts where you have them:** Exact counts are recovered from log-normalized and gene-scaled values. Where that is impossible, as in noisy or denoised values, cells are brought to one total, and strong noise can still make genes look spatial.
 - **Narrow gaps in 3D:** Two sheets of cells that face each other across an empty gap of less than about two cell spacings are still linked.
 - **Many domains take longer:** Where 12 or more domains are found, the tissue is looked at a second time in finer detail; a simulated tissue with 108 domains took about 7 times as long as when at most 32 were looked for.
-- **Signaling memory, range & flipping slopes:** Large signaling runs use more memory (~21 GB at 640,000 cells), long ligand ranges compress modestly (~1.5x), and spatially flipping receptor slopes still trigger 8–19% false calls at p < 0.05.
-- **Zero user tuning knobs:** Seven internal mathematical constants remain documented in source (see [CHANGELOG.md](CHANGELOG.md) for the full audit history and earlier release benchmarks).
+- **Signaling memory, range & flipping slopes:** Large signaling runs use more memory (8 to 12 GB at 640,000 cells), long ligand ranges compress modestly (~1.5x), and spatially flipping receptor slopes still trigger 8–19% false calls at p < 0.05.
 
 ## Citation & License
 
-Reproduce benchmarks and all five null classes locally with `python3 benchmarks/reproduce.py --quick` (or `--all --data-dir ./data`). Full release notes and archived benchmark tables live in [CHANGELOG.md](CHANGELOG.md). Released under the [MIT License](LICENSE).
+Check an installation in a minute, on simulated tissue and without any download, with [`benchmarks/reproduce_public.py`](https://github.com/openevidence/solstice/blob/main/benchmarks/reproduce_public.py). [`benchmarks/reproduce.py --all --data-dir ./data`](https://github.com/openevidence/solstice/blob/main/benchmarks/reproduce.py) scores your own annotated `.h5ad` or `.pbx` slides next to Scanpy + Leiden with the same number of domains. Release notes and earlier benchmarks are in the [changelog](https://github.com/openevidence/solstice/blob/main/CHANGELOG.md). Released under the [MIT License](https://github.com/openevidence/solstice/blob/main/LICENSE).
 
 ```bibtex
 @software{tarashansky2026solstice,

@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from .canonical import is_binary_count_matrix, is_raw_integer_counts, recover_exact_counts
+from .units import GeneUnits, find_gene_units
 from .geometry import SpatialComplex
 from .domains import DomainModel, DomainResult
 from .svg import find_svgs, SVGResult
@@ -148,10 +149,10 @@ def _write_spatial_graph(adata, dec: SpatialComplex) -> None:
     }
 
 
-def _resolve_anndata_counts(adata, layer: str | None = None) -> tuple[np.ndarray | sp.spmatrix, bool, str, int]:
+def _resolve_anndata_units(adata, layer: str | None = None, scaled: bool = True) -> tuple[np.ndarray | sp.spmatrix, bool, str, int, GeneUnits | None]:
     """Resolve raw integer counts from AnnData (layer -> X -> layers['counts'] -> raw.X -> exact verified recovery).
 
-    Returns (X_resolved, is_count_matrix, count_source, n_rows_scale_ambiguous).
+    Returns (X_resolved, is_count_matrix, count_source, n_rows_scale_ambiguous, gene_units); gene_units: how genes were scaled, if counts were found behind that (scaled=False: do not look).
     Never accepts binary 0/1 or unverified continuous inputs into the count model.
     """
     if layer is not None:
@@ -159,29 +160,32 @@ def _resolve_anndata_counts(adata, layer: str | None = None) -> tuple[np.ndarray
             raise KeyError(f"adata.layers[{layer!r}] not found (available layers: {list(adata.layers.keys())}).")
         X_in = adata.layers[layer]
         if _is_raw_integer_counts(X_in):
-            return X_in, True, f"layers[{layer!r}]", 0
+            return X_in, True, f"layers[{layer!r}]", 0, None
         if is_binary_count_matrix(X_in):
-            return X_in, False, "binary_01", 0
+            return X_in, False, "binary_01", 0, None
         log_base = adata.uns["log1p"].get("base", None) if ("log1p" in adata.uns and isinstance(adata.uns["log1p"], dict)) else None
         C_rec, info = recover_exact_counts(X_in, log_base=log_base)
         if C_rec is not None and info.get("verified", False):
-            return C_rec, True, f"recovered_{info['mode']}", int(info.get("n_rows_scale_ambiguous", 0))
-        return X_in, False, f"layers[{layer!r}]_unverified", 0
+            return C_rec, True, f"recovered_{info['mode']}", int(info.get("n_rows_scale_ambiguous", 0)), None
+        found = find_gene_units(X_in) if scaled else None
+        if found is not None:
+            return found[0], True, "recovered_scaled", 0, found[1]
+        return X_in, False, f"layers[{layer!r}]_unverified", 0, None
     X_in = adata.X
     if _is_raw_integer_counts(X_in):
-        return X_in, True, "X", 0
+        return X_in, True, "X", 0, None
     # E6a(1): adata.layers["counts"]
     if "counts" in adata.layers:
         X_lay = adata.layers["counts"]
         if X_lay.shape == X_in.shape and _is_raw_integer_counts(X_lay):
-            return X_lay, True, "layers['counts']", 0
+            return X_lay, True, "layers['counts']", 0, None
     # E6a(2): adata.raw.X (exact same shape and var_names)
     if adata.raw is not None:
         try:
             X_raw = adata.raw.X
             if X_raw.shape == X_in.shape and np.array_equal(np.asarray(adata.raw.var_names), np.asarray(adata.var_names)):
                 if _is_raw_integer_counts(X_raw):
-                    return X_raw, True, "raw.X", 0
+                    return X_raw, True, "raw.X", 0, None
         except Exception:
             pass
     # E6b: exact verified recovery from log1p(scale_i * C_ij) or linear (scale_i * C_ij)
@@ -190,10 +194,18 @@ def _resolve_anndata_counts(adata, layer: str | None = None) -> tuple[np.ndarray
         log_base = adata.uns["log1p"].get("base", None)
     C_rec, info = recover_exact_counts(X_in, log_base=log_base)
     if C_rec is not None and info.get("verified", False):
-        return C_rec, True, f"recovered_{info['mode']}", int(info.get("n_rows_scale_ambiguous", 0))
+        return C_rec, True, f"recovered_{info['mode']}", int(info.get("n_rows_scale_ambiguous", 0)), None
     if is_binary_count_matrix(X_in):
-        return X_in, False, "binary_01", 0
-    return X_in, False, "X_unverified", 0
+        return X_in, False, "binary_01", 0, None
+    found = find_gene_units(X_in) if scaled else None
+    if found is not None:
+        return found[0], True, "recovered_scaled", 0, found[1]
+    return X_in, False, "X_unverified", 0, None
+
+
+def _resolve_anndata_counts(adata, layer: str | None = None) -> tuple[np.ndarray | sp.spmatrix, bool, str, int]:
+    """_resolve_anndata_units(), without how genes were scaled."""
+    return _resolve_anndata_units(adata, layer=layer)[:4]
 
 
 def _normalize_cp10k_log1p(X: np.ndarray | sp.spmatrix) -> np.ndarray | sp.spmatrix:
@@ -507,25 +519,27 @@ class SOLSTICE:
             X_counts = X_in
             is_raw = False
             count_source = "X_raw_disabled"
-            n_ambig_rows = 0
+            n_ambig_rows, gene_units = 0, None
             do_norm = False
         else:
-            X_counts, is_raw, count_source, n_ambig_rows = _resolve_anndata_counts(adata, layer=layer)
+            X_counts, is_raw, count_source, n_ambig_rows, gene_units = _resolve_anndata_units(adata, layer=layer)
             do_norm = True if norm_opt is True else is_raw
         use_count_model = bool(do_norm and is_raw)
         use_binary_model = bool((norm_opt is not False) and (not use_count_model) and count_source == "binary_01")
-        allow_dm = bool(do_norm or use_binary_model)
+        allow_dm = norm_opt is not False and (use_count_model or use_binary_model or not do_norm)      # logarithms that were asked for are not taken back
         self._anndata_normalized_ = bool(do_norm)
         self._anndata_count_model_ = bool(use_count_model or use_binary_model)
         self._anndata_count_source_ = count_source
         self._anndata_depth_model_ = "count" if use_count_model else ("binary" if use_binary_model else "off")
 
         if (not use_count_model) and (not use_binary_model):
+            values = X_in.data if sp.issparse(X_in) else np.asarray(X_in)
+            how = "are divided by the total of the cell" if do_norm or (allow_dm and float(np.min(values, initial=0.0)) >= 0.0) else "are taken as they are"
             warnings.warn(
                 "SOLSTICE depth model is OFF (input is not raw integer counts, could not be exactly recovered "
-                "from layers['counts'], raw.X, or log1p/linear per-cell normalization, and is not binary 0/1). "
-                "Domain and SVG calls may follow sequencing-depth variation; pass raw integer counts for "
-                "depth-calibrated inference.",
+                "from layers['counts'], raw.X, log1p/linear per-cell normalization, or scaled log values, and is not binary 0/1). "
+                f"Values {how}; still, domain and SVG calls may follow "
+                "sequencing-depth variation. Pass raw integer counts for depth-calibrated inference.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -538,6 +552,8 @@ class SOLSTICE:
         self.complex_ = SpatialComplex(coords, device=self.device, operator=self.operator, samples=samples, seed=self.seed)
         self.domain_model_ = DomainModel(seed=self.seed)
         dom_res = self.domain_model_.fit(self.complex_, X_dom_svg, n_domains=n_domains, _allow_count_model=allow_dm)
+        if gene_units is not None:
+            self.domain_model_._gene_units = gene_units                     # a few new cells scaled alike cannot tell this by themselves
         self.domain_result_ = dom_res
         self.gene_names_ = np.asarray(gene_names)
         adata.obs["solstice_domain"] = pd.Categorical(dom_res.domains.astype(str))
@@ -645,10 +661,14 @@ class SOLSTICE:
         if layer is not None and layer not in adata_new.layers:
             raise KeyError(f"adata_new.layers[{layer!r}] not found (available layers: {list(adata_new.layers.keys())}).")
         X_src_all = adata_new.layers[layer] if layer is not None else adata_new.X
+        absent = np.zeros(len(self.gene_names_))                            # what a gene has where none of it is
         if self._anndata_count_model_:
-            X_res_new, ok_new, src_new, _ = _resolve_anndata_counts(adata_new, layer=layer)
+            units = self.domain_model_._gene_units
+            X_res_new, ok_new, src_new, *_ = _resolve_anndata_units(adata_new, layer=layer, scaled=units is None)
             if ok_new or src_new == "binary_01":
                 X_src_all = X_res_new
+            elif units is not None:
+                absent = units.zero                                         # transform() takes it back as it was done to the fit, or refuses
             else:
                 _vals = X_src_all.data if sp.issparse(X_src_all) else np.asarray(X_src_all)
                 if bool(np.any(~np.isfinite(_vals))):
@@ -682,14 +702,14 @@ class SOLSTICE:
             G_fit = len(self.gene_names_)
             present_idx = [i for i, g in enumerate(self.gene_names_) if str(g) in first_pos]
             src_idx = [first_pos[str(self.gene_names_[i])] for i in present_idx]
-            if sp.issparse(X_src):
+            if sp.issparse(X_src) and not absent.any():
                 X_sub = X_src.tocsc()[:, src_idx]
                 coo = X_sub.tocoo()
                 col_map = np.asarray(present_idx, dtype=np.int64)
                 X = sp.csr_matrix((coo.data, (coo.row, col_map[coo.col])), shape=(N_new, G_fit))
             else:
-                X = np.zeros((N_new, G_fit), dtype=np.float64)
-                X[:, present_idx] = np.asarray(X_src[:, src_idx], dtype=np.float64)
+                X = np.tile(absent.astype(np.float64), (N_new, 1))
+                X[:, present_idx] = X_src.tocsc()[:, src_idx].toarray() if sp.issparse(X_src) else np.asarray(X_src[:, src_idx])
 
         if self._anndata_normalized_ and not self._anndata_count_model_:
             X = _normalize_cp10k_log1p(X)

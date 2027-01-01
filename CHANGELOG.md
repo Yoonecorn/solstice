@@ -2,6 +2,31 @@
 
 All notable changes to SOLSTICE are documented in this file.
 
+## v0.27.0 (2026-12-31)
+
+This release handles data that was normalized or scaled before it reached SOLSTICE. Differences in sequencing depth no longer show up as domains or spatial genes in such data, and signaling needs about half the memory.
+
+- **Counts behind scaled values:** Values that were log-normalized and then divided by the deviation of each gene, centred, cut off at -10 and 10 (as by `scanpy.pp.scale` with `max_value=10`), or multiplied by any factor per gene are traced back to the exact counts, and those are analyzed. On 37 annotated slides this worked for every slide. A value that was cut off is taken as the smallest count that reaches the upper limit, or the largest that stays at the lower one.
+- **Values without counts:** Values that are not negative and hold no recoverable counts (corrected, denoised or noisy ones) are brought to one total per cell before domains and spatial genes are looked for.
+- **Structureless tissue stays whole:** In 11 kinds of input, 198 simulated tissues without domains but with very uneven depth: v0.26.0 split 96, this release none. Of 48 slides of 65,000 cells with varied inputs, none is split any more (one before). Of 3,600 genes that do not vary in space, 2 are called in gene-scaled values, where v0.26.0 called 2,284.
+- **Accuracy on scaled values:** On the same 37 slides, the mean adjusted Rand index rises from 0.462-0.470 to 0.478-0.483 when the number of domains is left open and from 0.491-0.498 to 0.513-0.516 when it is given. Counts and plain log-normalized values give the same domains as before, in the same time.
+- **New cells, scaled as the fit was:** `transform()` and `transform_anndata()` read them as the fitted data was read, even five cells that could not tell this by themselves, and also after `save()` and `load()`. A gene that the fit saw in no cell, or in one, was scaled in a way that nobody knows: any value of it counts as one molecule.
+- **Signaling memory:** On 640,000 cells, 16 pairs with named targets need 7.7 GiB (12.4 before), and 12 pairs tested against every gene 11.7 GiB (25.4 before). The largest intermediate tables are computed in blocks and fewer pairs are held at once. P-values are the same to within 1e-12.
+- **Same values, same result:** Sparse and dense copies of noisy values, or the same genes in another order, could give slightly different domains or confidences; they no longer do.
+- **Saved models:** Archives of earlier versions load as before. Models fitted on scaled or noisy values are saved in a new format, which earlier versions refuse; models fitted on counts keep the old one. Damaged archives of the new format give a clear error.
+- **Checking it yourself:** `benchmarks/reproduce_public.py` checks accuracy, null tissues, invariance and signaling on simulated tissue, without any download. `benchmarks/reproduce.py --all` now reads your own annotated slides; the download links it had were dead. Its Scanpy + Leiden comparison now searches for the resolution that gives as many clusters as there are domains, where it used one fixed resolution before.
+- **README:** Three figures and a video that showed results of v0.4 are gone. The description says more precisely where accuracy was measured, and on what data and processor the timing of 2 million cells.
+
+**Tradeoffs**
+
+- **Signaling time:** On 640,000 cells and 8 threads, 16 pairs with named targets take about 7% longer and 12 pairs tested against every gene about 10% longer; on slow machines it was up to 32% and 38%. Four pairs tested against every gene take 17 to 42% longer, because three are worked on at once and the fourth has to wait.
+- **Noisy values that were not corrected for depth:** When their logarithm is handed in, 1,063 of 3,600 genes that do not vary in space are still called (2,328 before), and in log-normalized values with 10% noise 302 are (2,284 before). Pass counts where you have them.
+- **Accuracy on noisy values:** With the number of domains left open, the mean adjusted Rand index falls in three of the 11 kinds of input (from 0.481 to 0.473, from 0.474 to 0.469 and from 0.452 to 0.451). It rises or stays when the number is given. Single slides move by up to 0.38 in either direction.
+- **Real slides without counts:** Two of our 42 benchmark slides hold values that are no counts, and their domains change. On osmFISH the adjusted Rand index falls from 0.668 to 0.663 when the number is left open and stays at 0.700 when it is given. The Stereo-seq olfactory bulb, which has no annotation, is divided into four domains instead of five and takes 26 seconds instead of 17.
+- **Stricter `transform()`:** A model fitted on gene-scaled values refuses new data that was scaled with other means and deviations, unless counts can be found in it. Values that are missing, infinite, or too large for any number of molecules are refused as well, and so are negative values if the fit had none.
+- **Perfectly regular grids:** On a rectangle or hexagon of evenly spaced spots that is its own mirror image, p-values of spatial genes and signaling can change when the tissue is rotated or mirrored, and a few cells can change their domain, as in earlier versions.
+- **Constants:** Seven internal constants remain open, none of them new.
+
 ## v0.26.0 (2026-12-30)
 
 This release removes three size limits (three-dimensional tissues above 60,000 cells, more than 32 domains, more than 24 gene programs) and corrects how sequencing depth enters two of the statistics.

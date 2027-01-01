@@ -14,8 +14,10 @@ from .consensus import Consensus, Map
 from .domains import DomainModel
 from .fine import FineStep, _Border
 from .moments import Products
+from .units import GeneUnits, OfTotals
 
 _FORMAT_SCHEMA = "solstice-model/v1"
+_FORMAT_SCHEMA_SCALED = "solstice-model/v2"                 # genes or cells were scaled back before the fit: versions before 0.27 would pass that over, so they must refuse
 
 
 class _ArrayStore:
@@ -205,6 +207,44 @@ def _unpack_depth_law(d: dict[str, Any] | None, arrs: Any) -> Any:
     return np.array(arrs[d["arr"]], copy=True)
 
 
+def _is_number(x: Any) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and bool(np.isfinite(x))
+
+
+def _is_bend(x: Any) -> bool:
+    """Of the natural logarithm that of a base."""
+    return _is_number(x) and 0.0 < x < 700.0 and bool(np.exp(x) > 1.0)
+
+
+def _unpack_gene_units(d: Any, arrs: Any, genes: int) -> GeneUnits | None:
+    if d is None:
+        return None
+    if not isinstance(d, dict) or set(d) != {"zero", "unit", "bend", "least", "most", "unsure"}:
+        raise ValueError("Invalid '_gene_units' in manifest: expected zero, unit, bend, least, most and unsure.")
+    names = [d[k] for k in ("zero", "unit", "unsure")]
+    if not all(isinstance(name, str) and name in arrs for name in names):
+        raise ValueError("Invalid '_gene_units' in manifest: an array is missing.")
+    zero, unit, unsure = (np.array(arrs[name], copy=True) for name in names)
+    if any(a.shape != (genes,) or a.dtype.kind != "f" for a in (zero, unit, unsure)):
+        raise ValueError(f"Invalid '_gene_units' in archive: expected one number for each of {genes} genes.")
+    if not (np.isfinite(zero).all() and (unit > 0.0).all() and np.isfinite(unsure).all() and (unsure >= 0.0).all()):      # the unit of a gene that was never seen is infinite
+        raise ValueError("Invalid '_gene_units' in archive: a value is out of range.")
+    if not (_is_bend(d["bend"]) and all(d[k] is None or _is_number(d[k]) for k in ("least", "most"))):
+        raise ValueError("Invalid '_gene_units' in manifest: bend has to be that of a logarithm, and least and most numbers or null.")
+    least, most = -np.inf if d["least"] is None else float(d["least"]), np.inf if d["most"] is None else float(d["most"])
+    if least > most:
+        raise ValueError("Invalid '_gene_units' in manifest: least is above most.")
+    return GeneUnits(zero, unit, float(d["bend"]), least, most, unsure)
+
+
+def _unpack_of_totals(d: Any) -> OfTotals | None:
+    if d is None:
+        return None
+    if not (isinstance(d, list) and len(d) == 2 and all(map(_is_number, d)) and (d[0] == 0.0 or _is_bend(d[0])) and d[1] > 0.0):
+        raise ValueError("Invalid '_of_totals' in manifest: expected 0 or what a logarithm was multiplied by, and a number above 0.")
+    return OfTotals(float(d[0]), float(d[1]))
+
+
 def save_solstice_model(model: Any, path: str | os.PathLike) -> str:
     """Serialize a fitted SOLSTICE estimator to a portable, pickle-free .solstice ZIP file."""
     if model.domain_model_ is None or not model.domain_model_.fitted:
@@ -217,7 +257,7 @@ def save_solstice_model(model: Any, path: str | os.PathLike) -> str:
     dm_arrays = {attr: st.put(getattr(dm, attr, None)) for attr in _DM_ARRAY_ATTRS}
 
     manifest = {
-        "schema": _FORMAT_SCHEMA,
+        "schema": _FORMAT_SCHEMA if dm._gene_units is None and dm._of_totals is None else _FORMAT_SCHEMA_SCALED,
         "solstice_version": __version__,
         "estimator": {
             "device": str(model.device),
@@ -238,6 +278,11 @@ def save_solstice_model(model: Any, path: str | os.PathLike) -> str:
             "_rms": None if getattr(dm, "_rms", None) is None else float(dm._rms),
             "_count_model_L_med": None if getattr(dm, "_count_model_L_med", None) is None else float(dm._count_model_L_med),
             "cv_pval_": None if getattr(dm, "cv_pval_", None) is None else float(dm.cv_pval_),
+            "_gene_units": None if dm._gene_units is None else {
+                "zero": st.put(dm._gene_units.zero), "unit": st.put(dm._gene_units.unit), "bend": float(dm._gene_units.bend),
+                "least": None if np.isinf(dm._gene_units.least) else float(dm._gene_units.least), "most": None if np.isinf(dm._gene_units.most) else float(dm._gene_units.most), "unsure": st.put(dm._gene_units.unsure),
+            },
+            "_of_totals": None if dm._of_totals is None else [float(dm._of_totals.bend), float(dm._of_totals.typical)],
             "arrays": dm_arrays,
             "products": _pack_products(getattr(dm, "products", None), st),
             "maps": _pack_consensus(getattr(dm, "maps", None), st),
@@ -308,7 +353,7 @@ def load_solstice_model(cls: type, path: str | os.PathLike) -> Any:
                 raise ValueError(f"Invalid SOLSTICE archive members: expected manifest.json & arrays.npz, got {sorted(names)}")
             manifest_raw = _read_bounded(zf, "manifest.json", _MAX_MANIFEST_BYTES)
             manifest = json.loads(manifest_raw.decode("utf-8"))
-            if not isinstance(manifest, dict) or manifest.get("schema") != _FORMAT_SCHEMA:
+            if not isinstance(manifest, dict) or manifest.get("schema") not in (_FORMAT_SCHEMA, _FORMAT_SCHEMA_SCALED):
                 raise ValueError(f"Unsupported SOLSTICE model schema: {manifest.get('schema') if isinstance(manifest, dict) else type(manifest).__name__!r}")
             npz_bytes = _read_bounded(zf, "arrays.npz", _MAX_ARRAYS_BYTES)
         _validate_inner_npz(npz_bytes, _MAX_ARRAYS_BYTES)
@@ -347,6 +392,10 @@ def load_solstice_model(cls: type, path: str | os.PathLike) -> Any:
             dm.hot_ = None
             for attr, key in dmd["arrays"].items():
                 setattr(dm, attr, np.array(arrs[key], copy=True) if key is not None else None)
+            if not isinstance(getattr(dm, "mu", None), np.ndarray):
+                raise ValueError("Invalid manifest['domain_model'] structure: the means of the genes are missing.")
+            dm._gene_units = _unpack_gene_units(dmd.get("_gene_units"), arrs, len(dm.mu))      # archives of versions before 0.27 have neither
+            dm._of_totals = _unpack_of_totals(dmd.get("_of_totals"))
             dm.products = _unpack_products(dmd["products"], arrs)
             dm.maps = _unpack_consensus(dmd["maps"], arrs)
             dm.fine = _unpack_fine(dmd["fine"], arrs)

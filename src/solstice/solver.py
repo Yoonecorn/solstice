@@ -8,6 +8,7 @@ spatial order, and blocks of columns are shared out over the cores.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 import os
 import threading
 import warnings
@@ -103,6 +104,24 @@ def workers(fn):
             finally:
                 del _inside.pool, _inside.width
     return wrapped
+
+
+def _c_library():
+    """The part of the C library that gives memory back, where there is one."""
+    try:
+        trim = ctypes.CDLL(None).malloc_trim
+        trim.argtypes, trim.restype = [ctypes.c_size_t], ctypes.c_int
+        return trim
+    except (AttributeError, OSError, TypeError):
+        return lambda pad: 0
+
+
+_trim = _c_library()
+
+
+def trim_heap() -> None:
+    """Memory of arrays that are gone goes back to the system; the C library would keep it, for every thread some."""
+    _trim(0)
 
 
 def share_out(task, items: list, crew: int | None = None) -> list:

@@ -412,6 +412,7 @@ def _verify_count_ray(x: np.ndarray, b: np.ndarray, rows: np.ndarray, m: np.ndar
 def recover_exact_counts(
     X: np.ndarray | sp.spmatrix,
     log_base: float | None = None,
+    error: np.ndarray | None = None,
 ) -> tuple[sp.csr_matrix | None, dict]:
     """Recover exact integer counts from log1p(scale_i * C_ij) or linear (scale_i * C_ij).
 
@@ -421,18 +422,31 @@ def recover_exact_counts(
     to the row's smallest nonzero entry, accepting a common row multiplier only when an integer
     determinant certifies it is minimal and every entry verifies. When log_base is omitted, tries
     natural log1p followed by linear per-cell scaling (maybe_recover_counts additionally checks log2 and log10).
+    error: of every stored value how far off it may be, relative to it, if more was done to them than storing them.
     """
 
     Xc = X.tocsr(copy=True) if sp.issparse(X) else sp.csr_matrix(np.asarray(X))
+    if error is not None:                                                  # in the order of the values, whatever happens to that
+        error = np.full(Xc.data.shape, float(error)) if np.ndim(error) == 0 else np.array(error, dtype=np.float64)      # a copy, for it is sorted
+        if error.shape != Xc.data.shape:
+            raise ValueError(f"error has shape {error.shape}, expected one number for each of {Xc.nnz} stored values.")
+        off = sp.csr_matrix((error, Xc.indices.copy(), Xc.indptr.copy()), shape=Xc.shape)
+        off.sort_indices()
+        Xc.sort_indices()
+        if not Xc.has_canonical_format:
+            raise ValueError("X holds more than one value for a cell and a gene: with error given, sum them up first.")
+        error = off.data[Xc.data != 0]
     Xc.sum_duplicates()
     Xc.eliminate_zeros()
     dt = Xc.dtype
     data = Xc.data.astype(np.float64, copy=False)
     if data.size == 0 or not np.all(np.isfinite(data)) or float(np.min(data)) < 0.0:
         return None, {"verified": False, "reason": "non_finite_or_negative"}
-    if dt == np.float64 and np.array_equal(data, data.astype(np.float32).astype(np.float64)):
+    if dt == np.float64 and float(np.max(data)) <= float(np.finfo(np.float32).max) and np.array_equal(data, data.astype(np.float32).astype(np.float64)):
         dt = np.dtype(np.float32)
     eps = float(np.finfo(dt).eps) if np.issubdtype(dt, np.floating) else float(np.finfo(np.float64).eps)
+
+    times = 1.0 if error is None else np.maximum(np.asarray(error, dtype=np.float64) / eps, 1.0)
 
     N = Xc.shape[0]
     indptr = Xc.indptr
@@ -451,6 +465,8 @@ def recover_exact_counts(
         if float(np.max(c_est)) > 1e7:
             return None, {"verified": False, "mode": mode_tag, "reason": "ratio_overflow"}
         bound_1 = 4.0 * eps * c_est * (rel_err_y + re_min_row[rows_of_nz] + 2.0)
+        if error is not None and np.any(bound_1 >= 0.5):                   # any number is as near to a whole one
+            return None, {"verified": False, "mode": mode_tag, "reason": "ambiguous_bound"}
         c_rnd = np.rint(c_est)
         ok = (c_rnd >= 1.0) & (np.abs(c_est - c_rnd) <= np.maximum(bound_1, 4.0 * eps))
         n_gcd_rows = 0
@@ -482,13 +498,13 @@ def recover_exact_counts(
 
     def _try_base(tag: str, ln_b: float):
         if ln_b == 0.0:
-            return _try_y(data, np.ones_like(data), tag)
+            return _try_y(data, np.ones_like(data) * times, tag)
         xs = data * ln_b
         if float(np.max(xs)) > 50.0:
             return None, {"verified": False, "mode": tag, "reason": "overflow"}
         y1 = np.expm1(xs)
         re1 = (xs * np.exp(xs)) / np.maximum(y1, 1e-30)
-        return _try_y(y1, re1, tag)
+        return _try_y(y1, re1 * times, tag)
 
     if log_base is not None:
         lb = float(log_base)
@@ -790,12 +806,30 @@ def maybe_recover_counts(X: np.ndarray | sp.spmatrix) -> tuple[np.ndarray | sp.s
     densest-row probe solely to fast-exit genuinely non-integer continuous inputs (never skipping
     on empty or binary_or_constant subsets). Returns (C_csr, True) only on verified recovery.
     """
+    return recovered_counts(X)[:2]
+
+
+def recovered_counts(X: np.ndarray | sp.spmatrix) -> tuple[np.ndarray | sp.spmatrix, bool, object | None]:
+    """maybe_recover_counts(), also from values whose genes were scaled, centred or not (units.py); and what was done to the genes, None if nothing."""
     N = X.shape[0]
     if N == 0 or X.shape[1] == 0:
-        return X, False
+        return X, False, None
     vals = X.data if sp.issparse(X) else np.asarray(X).ravel()
-    if vals.size == 0 or not np.all(np.isfinite(vals)) or float(np.min(vals)) < 0.0:
-        return X, False
+    if vals.size == 0 or not np.all(np.isfinite(vals)):
+        return X, False, None
+    if float(np.min(vals)) >= 0.0:
+        C = _counts_of_cells(X)
+        if C is not None:
+            return C, True, None
+    from .units import find_gene_units
+
+    found = find_gene_units(X)
+    return (X, False, None) if found is None else (found[0], True, found[1])
+
+
+def _counts_of_cells(X: np.ndarray | sp.spmatrix) -> sp.csr_matrix | None:
+    """Exact counts behind values that were divided by something for every cell, and of which a logarithm may have been taken."""
+    N = X.shape[0]
     Xp = None
     if N > 512:
         if sp.issparse(X):
@@ -814,6 +848,7 @@ def maybe_recover_counts(X: np.ndarray | sp.spmatrix) -> tuple[np.ndarray | sp.s
             if len(nz) > 512:
                 rsum = Xd[nz].sum(axis=1)
                 Xp = Xd[nz[np.lexsort((-rsum, -nnz_r[nz]))[:512]]]
+    X = X.tocsr() if sp.issparse(X) else X
     for lb in (None, 2.0, 10.0):
         if Xp is not None:
             cp_r, p_info = recover_exact_counts(Xp, log_base=lb)
@@ -824,7 +859,11 @@ def maybe_recover_counts(X: np.ndarray | sp.spmatrix) -> tuple[np.ndarray | sp.s
             )
             if cp_r is None and not ambig:
                 continue
+        # a cell says by itself how it was scaled, so a few at a time will do, unless these are too few to say anything
+        parts = [recover_exact_counts(X[b], log_base=lb) for b in blocks_of(N, 1 << 16)] if N > 1 << 16 else []
+        if parts and all(part is not None for part, _ in parts) and len({info["mode"] for _, info in parts}) == 1:
+            return sp.vstack([part for part, _ in parts], format="csr")
         c_rec, info = recover_exact_counts(X, log_base=lb)
         if c_rec is not None and info.get("verified", False):
-            return c_rec, True
-    return X, False
+            return c_rec
+    return None

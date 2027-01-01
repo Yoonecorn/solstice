@@ -32,6 +32,8 @@ def test_sl01_readme_quickstart_executes_verbatim_and_find_svgs_alias(tmp_path):
     """SL-01: The exact fenced Python Quickstart in README.md executes verbatim with zero errors, and find_svgs=True alias works."""
     ad = pytest.importorskip("anndata")
     repo_root = pathlib.Path(__file__).resolve().parent.parent
+    if not (repo_root / "README.md").is_file():
+        pytest.skip("the tests were taken out of the package: no README.md beside them")
     readme_txt = (repo_root / "README.md").read_text(encoding="utf-8")
     m = re.search(r"## Quickstart\s+```python\n(.*?)```", readme_txt, flags=re.S)
     assert m is not None, "README.md missing Quickstart fenced Python block"
@@ -45,7 +47,7 @@ def test_sl01_readme_quickstart_executes_verbatim_and_find_svgs_alias(tmp_path):
     unseen_adata.obsm["spatial"] = coords.copy()
 
     # Build a synthetic tissue.pbx for the .pbx Quickstart lines
-    from tests.test_pbx import write_synthetic_pbx
+    from test_pbx import write_synthetic_pbx
     pbx_path = write_synthetic_pbx(tmp_path / "tissue.pbx", X, coords, gnames)
 
     orig_cwd = os.getcwd()

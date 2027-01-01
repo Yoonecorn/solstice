@@ -25,7 +25,7 @@ from scipy.stats import rankdata, t as student_t
 from scipy.special import ndtr
 from sklearn.utils.extmath import svd_flip
 from .canonical import (
-    maybe_recover_counts,
+    recovered_counts,
     canonical_cell_order,
     in_one_order,
     compact_groups,
@@ -44,6 +44,7 @@ from .moments import Products
 from .resolution import FOREST, domain_count
 from .scan import hot_programs
 from . import _cpu
+from .units import GeneUnits, OfTotals, in_one_form, row_sums
 from .solver import blocks_of, share_out, team, workers
 
 
@@ -1275,12 +1276,19 @@ def _in_double(X: np.ndarray | sp.spmatrix) -> np.ndarray | sp.csr_matrix:
     return X.tocsr().astype(np.float64, copy=False) if sp.issparse(X) else np.asarray(X, dtype=np.float64)
 
 
+def _row_norms(X: np.ndarray | sp.spmatrix) -> np.ndarray:
+    return np.sqrt(np.asarray(X.multiply(X).sum(axis=1)).ravel() if sp.issparse(X) else np.sum(np.asarray(X, dtype=np.float64) ** 2, axis=1))
+
+
 class DomainModel:
     """Domains of a tissue, or of several sections together, and of new tissue."""
 
     def __init__(self, seed: int = 0):
         self.seed = seed
         self.fitted = False
+        self._gene_units: GeneUnits | None = None                          # what was done to the genes of the fit, if counts were found behind it
+        self._told: np.ndarray | None = None                               # while fitting: how much there was of every cell before that
+        self._of_totals: OfTotals | None = None                            # how values that are no counts are brought to one total
 
     def _compute_spatial_gene_weights(
         self,
@@ -1708,14 +1716,22 @@ class DomainModel:
     @workers
     def fit(self, dec: SpatialComplex, X: np.ndarray | sp.spmatrix, n_domains: int | None = None, _allow_count_model: bool = True) -> DomainResult:
         """The domains of a tissue; n_domains: their number, if it is given."""
+        self._gene_units = self._of_totals = None
         # Recover primitive counts before duplicate-coordinate tie breaking so normalized inputs match raw byte-for-byte.
         use_count_model = bool(_allow_count_model and is_raw_integer_counts(X))
         use_binary_model = bool(_allow_count_model and (not use_count_model) and is_binary_count_matrix(X))
         if _allow_count_model and (not use_count_model) and (not use_binary_model):
-            X, use_count_model = maybe_recover_counts(X)
+            X, use_count_model, self._gene_units = recovered_counts(X)
+        told = None                                                        # how much of every cell there is to see, if its total is taken out
         if (not use_count_model) and (not use_binary_model):
-            X = _in_double(X)
-        given, order = dec, self._cells_in_order(dec, X)
+            X = measured = _in_double(X)
+            self._of_totals = OfTotals.of(one := in_one_form(X)) if _allow_count_model else None
+            if self._of_totals is not None:
+                measured, told, X = one, np.sqrt(row_sums(one, one.data**2)), self._of_totals(one)
+        else:
+            measured = X
+        given, order = dec, self._cells_in_order(dec, measured)            # two cells at one place may differ in nothing but their total
+        self._told = None if told is None else told[order]
         raw_sp_counts = bool(use_count_model and sp.issparse(X))
         dec, (X, self._genes) = dec.taken_in(order), in_one_order(X, order, dtype=np.float64 if (raw_sp_counts or not use_binary_model) else None)
         N, total, self.hot_ = dec.N, np.asarray(X.sum(axis=1), dtype=np.float64).ravel(), None
@@ -2256,7 +2272,7 @@ class DomainModel:
         counts, binary = isinstance(X, _NullCenteredLog1pMatrix), isinstance(X, _BinaryCloglogMatrix) and not isinstance(X, _NullCenteredLog1pMatrix)
         if not counts and not binary:
             # On continuous inputs, X.sum(axis=1) cancels to 0 on centered/standardized matrices; row L2 norm tracks local technical amplitude!
-            depth = np.sqrt(np.asarray(X.multiply(X).sum(axis=1)).ravel() if sp.issparse(X) else np.sum(np.asarray(X, dtype=np.float64) ** 2, axis=1))
+            depth = _row_norms(X) if self._told is None else self._told
 
         def level(F: np.ndarray, w: np.ndarray, H: sp.csr_matrix = H) -> np.ndarray:
             """Mean of every section (or other group of cells, the rows of H), at each of its cells."""
@@ -2397,7 +2413,9 @@ class DomainModel:
                     far = np.einsum("ij,ij->i", Y, Y)
                     Y /= np.sqrt(far + max(float(np.median(far)), 1e-300))[:, None]
                     Y -= level(Y, 1.0 - seen)
-            least = min(least, chance(Y, size, seen, groups=H_null if (counts and disjoint_sections) else H))
+            # what is bounded depends on how much was seen of a cell, so then as well only cells are compared of which as much was seen
+            groups = H_null if (counts and disjoint_sections) else H if self._told is None or counts or binary else equally_deep(seen, _capture_instrument(seen))
+            least = min(least, chance(Y, size, seen, groups=groups))
         if asked * least < _NULL_ALPHA:
             return min(1.0, asked * least)
         for seen, values, mu, keep, w in halves:
@@ -2491,11 +2509,18 @@ class DomainModel:
             raise ValueError(f"X_new has {X_new.shape[1]} genes, expected {len(self.mu)} from fit().")
         given, order = dec_new, None
         if self._count_model_pg is not None and not is_raw_integer_counts(X_new):
-            X_new, _ = maybe_recover_counts(X_new)
+            counts = None if self._gene_units is None else self._gene_units.counts(X_new)
+            X_new = recovered_counts(X_new)[0] if counts is None else counts
+            if self._gene_units is not None and not is_raw_integer_counts(X_new) and not is_binary_count_matrix(X_new):      # cells of which little was seen
+                raise ValueError("X_new holds no counts and was not scaled as the tissue of fit() was: give it scaled by the same means and deviations, or as counts.")
         if self._count_model_pg is None and getattr(self, "_binary_model_pg", None) is None:
-            X_new = _in_double(X_new)
+            X_new = measured = _in_double(X_new)
+            if self._of_totals is not None:
+                measured, X_new = in_one_form(X_new), self._of_totals(X_new)
+        else:
+            measured = X_new
         if given is not None:
-            order = self._cells_in_order(given, X_new)
+            order = self._cells_in_order(given, measured)
             dec_new = given.taken_in(order)
         X_new = in_one_order(X_new, order, self._genes)[0]
 
